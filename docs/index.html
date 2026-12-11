@@ -5,11 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'">
   <title>MCP Master Tester: test any MCP server</title>
-  <meta name="description" content="Debug any MCP server in a local web UI, then guard it in CI with lint and a smoke test. Free and open source. One npx command, two dependencies.">
+  <meta name="description" content="Debug any MCP server in a local web UI, then guard it in CI with lint, a token budget, a smoke test, a breaking-change diff, tool-selection evals, a registry entry check, a 2026-07-28 spec check and session recording. Free and open source. One npx command, one dependency.">
   <link rel="canonical" href="https://simplymanas.github.io/mcp-master-tester/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="MCP Master Tester: test any MCP server">
-  <meta property="og:description" content="Debug any MCP server in a local web UI, then guard it in CI with lint and a smoke test.">
+  <meta property="og:description" content="Debug any MCP server in a local web UI, then guard it in CI with lint, a smoke test, a breaking-change diff, tool-selection evals, a registry entry check, a 2026-07-28 spec check and session recording.">
   <meta property="og:url" content="https://simplymanas.github.io/mcp-master-tester/">
   <meta property="og:image" content="https://simplymanas.github.io/mcp-master-tester/screenshot-tool.png">
   <meta name="twitter:card" content="summary_large_image">
@@ -21,10 +21,11 @@
   <div class="wrap">
     <a class="brand" href="./"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1l7 7-7 7-7-7z"/></svg>MCP Master Tester</a>
     <nav class="site-nav" aria-label="Site">
-      <a href="./" aria-current="page" class="hide-sm">Home</a>
+      <a href="./" class="hide-sm" aria-current="page">Home</a>
       <a href="guide.html">Docs</a>
-      <a href="survey.html">Survey</a>
-      <a href="https://github.com/simplymanas/mcp-master-tester" target="_blank" rel="noopener">GitHub</a>
+      <a href="survey.html" class="hide-sm">Survey</a>
+      <a href="scorecard.html">Scorecard</a>
+      <a href="https://github.com/simplymanas/mcp-master-tester" target="_blank" rel="noopener" class="hide-sm">GitHub</a>
     </nav>
   </div>
 </header>
@@ -33,7 +34,7 @@
   <section class="hero">
     <div class="wrap">
       <h1>Test any MCP server</h1>
-      <p class="lede">Debug any MCP server in a local web UI, then guard it in CI with lint and a smoke test. Free, open source, and it runs on your machine.</p>
+      <p class="lede">Debug any MCP server in a local web UI, then guard it in CI with lint, a smoke test, a breaking-change diff and tool-selection evals. Free, open source, and it runs on your machine.</p>
       <div class="cmd"><code>npx mcp-master-tester</code></div>
       <div class="actions">
         <a class="btn primary" href="guide.html#quick-start">Get started</a>
@@ -42,7 +43,7 @@
       </div>
       <ul class="facts">
         <li><strong>stdio</strong>, <strong>Streamable HTTP</strong> and <strong>SSE</strong></li>
-        <li><strong>2</strong> dependencies</li>
+        <li><strong>1</strong> dependency</li>
         <li>No build step</li>
         <li>MIT licence</li>
       </ul>
@@ -58,8 +59,8 @@
 
   <section class="band first">
     <div class="wrap">
-      <h2>One tool, five jobs</h2>
-      <p class="intro">Point it at a server, either a local command over stdio or a remote URL. Use the web UI while you build, and the same checks from the command line in CI.</p>
+      <h2>One tool, eight jobs</h2>
+      <p class="intro">Point it at a server, either a local command over stdio or a remote URL, on <span class="nowrap">MCP 2026-07-28</span> or the 2025 versions. Use the web UI while you build, and the same checks from the command line in CI.</p>
       <div class="trio jobs">
         <div class="card">
           <span class="tag">Explore</span>
@@ -69,7 +70,7 @@
         <div class="card">
           <span class="tag">Lint</span>
           <h3>Check what the model sees</h3>
-          <p>Spec errors, missing descriptions, look-alike tools a model may confuse, missing safety labels, and tool lists so large they eat the context window.</p>
+          <p>Spec errors, missing descriptions, look-alike tools a model may confuse, missing safety labels, and tool lists so large they eat the context window. Set a token budget and CI fails when the list grows past it. Tools whose results go stale must say how old they are. Hidden instructions are flagged, and the findings copy as a prompt for your coding agent.</p>
         </div>
         <div class="card">
           <span class="tag">Smoke test</span>
@@ -84,7 +85,22 @@
         <div class="card">
           <span class="tag">Eval</span>
           <h3>Check the model picks right</h3>
-          <p>List requests your users make and the tool each should lead to. A model gets your real tool list and each request; the report shows wrong picks and which tools it mixed up.</p>
+          <p>List requests your users make and the tool each should lead to. A model gets your real tool list and each request; the report shows wrong picks and which tools it mixed up. Compare Claude with OpenAI or local models.</p>
+        </div>
+        <div class="card">
+          <span class="tag">Registry</span>
+          <h3>Check your registry entry</h3>
+          <p>Clients start your server from its server.json in the MCP Registry. Check that file before you publish, and see the exact command clients will run, so an entry that starts the wrong program never ships.</p>
+        </div>
+        <div class="card">
+          <span class="tag">Record</span>
+          <h3>See what a real session used</h3>
+          <p>Put it between Claude Code, Cursor or Claude Desktop and your server. It passes everything through and saves the session on your machine: calls, failures and timings per tool, how many tokens each tool's results add, and the tools never called.</p>
+        </div>
+        <div class="card">
+          <span class="tag">Spec</span>
+          <h3>Follow the 2026-07-28 rules</h3>
+          <p>The new protocol version drops the handshake and the session. Check that your server answers server/discover, labels every result, sends cache hints, and rejects bad requests with the right error codes and HTTP status, with a fix for each finding.</p>
         </div>
       </div>
 
@@ -102,7 +118,7 @@
       <div class="feature">
         <div>
           <h3>Lint that knows how models fail</h3>
-          <p>Every finding links to its tool. Beyond the spec, it flags what trips models up in practice: <code>get_user</code> next to <code>getUsers</code>, a string that should be an enum, a list tool with no limit, a tool marked read-only but named <code>cancel_booking</code>.</p>
+          <p>Every finding links to its tool. Beyond the spec, it flags what trips models up in practice: <code>get_user</code> next to <code>getUsers</code>, a string that should be an enum, a list tool with no limit, a tool marked read-only but named <code>cancel_booking</code>, a description that hides a message in invisible characters or tells the model to keep something from the user.</p>
           <p><a href="guide.html#lint">How lint works</a></p>
         </div>
         <figure class="shot">
@@ -126,13 +142,15 @@
   <section class="band" id="ci">
     <div class="wrap">
       <h2>Add it to CI in three lines</h2>
-      <p class="intro">The GitHub Action runs lint and the smoke test, shows each finding as an annotation on the workflow run, and fails the job when something is wrong.</p>
+      <p class="intro">The GitHub Action runs lint and the smoke test, plus the diff once a tool lockfile is in the repo and evals once you add cases and an API key. It shows each finding as an annotation on the workflow run, and fails the job when something is wrong.</p>
 <pre><code>- uses: simplymanas/mcp-master-tester@v1
   with:
     command: node dist/index.js</code></pre>
       <p>Without the action, on GitHub or any other CI system, the same checks are two commands that exit non-zero on a problem:</p>
 <pre><code>- run: npx -y mcp-master-tester lint --format github --fail-on warn -- node dist/index.js
 - run: npx -y mcp-master-tester smoke --format github -- node dist/index.js</code></pre>
+      <p>To keep the tool list from creeping up, give lint a budget. Going over it is an error that names the largest tools, so each new tool becomes a decision. Add <code>--tokenizer o200k</code> for exact counts instead of an estimate (<a href="guide.html#lint-budget">how budgets work</a>):</p>
+<pre><code>- run: npx -y mcp-master-tester lint --max-tokens 6000 --max-tool-tokens 800 -- node dist/index.js</code></pre>
 <pre><code>mcp-master-tester lint · my-server v1.4.0 · 12 tools · stdio
 
   error  send_mail    required "subject" is not defined in properties
@@ -149,7 +167,7 @@
       <div>
         <h2>Small on purpose</h2>
         <ul class="checks">
-          <li>Two runtime dependencies: the official MCP SDK and Express.</li>
+          <li>One runtime dependency: the official MCP SDK.</li>
           <li>No build step and no frontend framework. Plain JavaScript you can read.</li>
           <li>No install scripts, and nothing loaded from the internet: no CDN, fonts or analytics.</li>
           <li>A weight budget in the test suite, so a pull request that adds a dependency fails CI.</li>
@@ -181,10 +199,15 @@
           <h3>The complete setup guide</h3>
           <p class="muted">An illustrated overview on YouTube.</p>
         </a>
-        <a class="card link" href="survey.html">
-          <span class="tag">Survey</span>
-          <h3>How much context do popular MCP servers use?</h3>
-          <p class="muted">28 servers, 335 tools, measured.</p>
+        <a class="card link" href="how-it-works.html">
+          <span class="tag">Technical guide</span>
+          <h3>How MCP Master Tester works</h3>
+          <p class="muted">The protocol on the wire, then every part of the tester.</p>
+        </a>
+        <a class="card link" href="scorecard.html">
+          <span class="tag">Scorecard</span>
+          <h3>What popular MCP servers send on every request</h3>
+          <p class="muted">The 100 most downloaded registry servers, measured every month.</p>
         </a>
       </div>
       <p class="after">Building MCP servers or found a bug? <a href="https://github.com/simplymanas/mcp-master-tester/issues" target="_blank" rel="noopener">Open an issue</a>, or see <a href="https://github.com/simplymanas/mcp-master-tester/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">how to contribute</a>. First-time contributors are welcome.</p>

@@ -4,11 +4,17 @@
 // Pure functions with no DOM access, so the browser (app.js) and the unit tests (test/lint.test.js)
 // share one implementation.
 
+import { scanTool } from './hidden.js';
+
 export const BIG_RESULT_CHARS = 40000;      // ≈10k tokens: one result this big crowds a client's context
 export const BIG_DESCRIPTION_CHARS = 2000;  // ≈500 tokens for a single tool description
 export const BIG_CATALOG_CHARS = 40000;     // ≈10k tokens for all tool definitions, sent on every model request
 export const INDENT_MIN_CHARS = 200;        // ≈50 tokens of indentation a dedent would remove from one description…
 export const INDENT_MIN_SHARE = 0.15;       // …that is also at least this share of the description
+export const REPEAT_MIN_CHARS = 80;         // ≈20 tokens: a parameter description long enough that repeating it costs something…
+export const REPEAT_MIN_TOOLS = 3;          // …on at least this many tools…
+export const REPEAT_MIN_EXTRA_CHARS = 400;  // …whose copies beyond the first add up to ≈100 tokens; ≈500 tokens makes it a warning
+export const REPEAT_WARN_EXTRA_CHARS = 2000;
 export const approxTokens = (chars) => Math.round(chars / 4).toLocaleString('en-US');
 
 /**
@@ -21,6 +27,8 @@ export const approxTokens = (chars) => Math.round(chars / 4).toLocaleString('en-
  *   maxTokens:     the whole tool list (replaces the fixed ~10k warning)
  *   maxToolTokens: any one tool definition
  *   tokenizer:     { name, count(text) } to count the budgets with a real tokenizer instead of characters / 4
+ *   timeSensitive: names of tools whose results go stale (prices, stock, statuses); each must declare a
+ *                  required, non-null source timestamp in its output schema (see freshnessFindings)
  * @returns {{sev: 'error'|'warn'|'info', target: string, msg: string}[]}
  */
 export function lintTools(tools, runtime = {}, budget = {}) {
@@ -29,6 +37,8 @@ export function lintTools(tools, runtime = {}, budget = {}) {
   const seen = new Set();
 
   for (const t of tools) {
+    // Text aimed at the model that a person reviewing the tool wouldn't see or expect (hidden.js).
+    for (const h of scanTool(t)) add(h.sev, t.name, `${h.where} ${h.msg}`);
     if (seen.has(t.name)) add('error', t.name, 'duplicate tool name');
     seen.add(t.name);
     if (!/^[A-Za-z0-9_.-]{1,128}$/.test(t.name)) add('warn', t.name, 'name should match [A-Za-z0-9_.-]{1,128}');
@@ -105,6 +115,18 @@ export function lintTools(tools, runtime = {}, budget = {}) {
     }
   }
 
+  if (Array.isArray(budget.timeSensitive) && budget.timeSensitive.length) {
+    for (const f of freshnessFindings(tools, budget.timeSensitive)) add(f.sev, f.target, f.msg);
+  }
+
+  // The same long parameter description pasted into many tools is sent once per tool, on every request.
+  for (const r of repeatedParamDescriptions(tools)) {
+    const names = [...new Set(r.params.map((p) => `"${p.param}"`))];
+    const where = names.length === 1 ? `parameter ${names[0]}` : `parameters ${names.slice(0, 3).join(', ')}${names.length > 3 ? ', …' : ''}`;
+    add(r.extraChars >= REPEAT_WARN_EXTRA_CHARS ? 'warn' : 'info', r.params[0].tool,
+      `${where} ${names.length === 1 ? 'has' : 'have'} the same ~${approxTokens(r.chars)}-token description in ${r.tools} tools, ~${approxTokens(r.extraChars)} tokens of repeats on every request — say it in full once and keep the other copies to a short line`);
+  }
+
   // Tools a model could mix up.
   const similar = new Map();
   for (const { a, b, why } of confusablePairs(tools)) {
@@ -126,6 +148,8 @@ export function lintTools(tools, runtime = {}, budget = {}) {
   // Runtime findings from calls made in this session.
   for (const [name, chars] of Object.entries(runtime.bigResults ?? {}))
     add('warn', name, `a call returned ~${approxTokens(chars)} tokens of output — cap it, paginate, or summarize (threshold ~${approxTokens(BIG_RESULT_CHARS)})`);
+  for (const [name, msg] of Object.entries(runtime.hiddenInResults ?? {}))
+    add('warn', name, `a call returned text that ${msg.replace(/^hides/, 'hid')}`);
   for (const [name, text] of Object.entries(runtime.badErrors ?? {}))
     add('warn', name, `returned isError with no useful message (${text ? `"${text}"` : 'empty'}) — say what went wrong and how to fix the call, so the model can recover`);
 
@@ -137,7 +161,7 @@ export function lintTools(tools, runtime = {}, budget = {}) {
 // The lint report as Markdown, for pasting into an issue or a pull request. Server names, tool names
 // and messages come from the server, so table cells lose their pipes, newlines and backticks.
 export function lintMarkdown(findings, { serverInfo, tools, size } = {}) {
-  const cell = (s) => String(s ?? '').replace(/\r?\n/g, ' ').replace(/\|/g, '\\|').replace(/`/g, "'");
+  const cell = (s) => String(s ?? '').replace(/\r?\n/g, ' ').replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/`/g, "'");
   const count = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
   const n = (sev) => findings.filter((f) => f.sev === sev).length;
   const name = serverInfo?.name ? `${cell(serverInfo.name)}${serverInfo.version ? ` v${cell(serverInfo.version)}` : ''}` : 'MCP server';
@@ -203,6 +227,74 @@ export function sizeLines(size, { largest = 5 } = {}) {
   if (size.tools.length > 1) lines.largest = `Largest: ${size.tools.slice(0, largest).map((t) => `${t.name} ${k(t.tokens)}`).join(', ')}`;
   if (size.params) lines.params = `Parameters: ${size.paramsNoDescription.toLocaleString('en-US')} of ${size.params.toLocaleString('en-US')} have no description`;
   return lines;
+}
+
+// ---------------------------------------------------------------- freshness
+
+// A result's age can only be checked if the result says how old it is. MCP results carry no HTTP
+// headers, so the time has to be in the payload, and only the output schema can promise it's there.
+export const SOURCE_TIME_RE = /^(source_?(updated_?at|timestamp|time|date)|updated_?at|last_?(modified|updated)(_?at)?|as_?of|data_?(timestamp|as_?of)|valid_?at|observed_?at|effective_?at)$/i;
+export const FETCHED_TIME_RE = /^(fetched|retrieved|queried|received)_?(at|time|timestamp)$/i;
+// Fields that usually go stale, for the hint about tools nobody listed.
+const STALE_FIELD_RE = /^(price|prices|unit_?price|amount|balance|rate|rates|fx_?rate|quote|quotes|bid|ask|stock|in_?stock|inventory|availability|available|status|order_?status|eta|fare|fee|fees)$/i;
+
+const canBeNull = (s) => !s || typeof s !== 'object' || s.nullable === true
+  || (Array.isArray(s.type) ? s.type.includes('null') : s.type === 'null')
+  || [s.anyOf, s.oneOf].some((list) => Array.isArray(list) && list.some((x) => x?.type === 'null'));
+
+// Every object property in a schema, with whether its parent requires it: [{ name, schema, required, path }].
+function schemaProperties(schema, path = '', out = [], depth = 0) {
+  if (!schema || typeof schema !== 'object' || depth > 6) return out;
+  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+  for (const [name, sub] of Object.entries(schema.properties ?? {})) {
+    out.push({ name, schema: sub, required: required.has(name), path: path ? `${path}.${name}` : name });
+    schemaProperties(sub, path ? `${path}.${name}` : name, out, depth + 1);
+  }
+  if (schema.items) schemaProperties(schema.items, `${path}[]`, out, depth + 1);
+  for (const key of ['anyOf', 'oneOf', 'allOf']) for (const sub of Array.isArray(schema[key]) ? schema[key] : []) schemaProperties(sub, path, out, depth + 1);
+  return out;
+}
+
+/**
+ * Checks that each time-sensitive tool's output schema promises the result's age.
+ * error: a listed tool doesn't exist, has no output schema, or its schema has no source timestamp
+ *        that is required and can't be null. A missing source time must read as stale, not current.
+ * warn:  no fetched-at time (when this copy was read), which tells a cached result from a fresh one.
+ * info:  a tool that isn't listed but returns fields that usually go stale (price, status, stock...):
+ *        an unlisted tool is treated as timeless, so a forgotten one slips through.
+ * @param {object[]} tools
+ * @param {string[]} names  the time-sensitive tools
+ */
+export function freshnessFindings(tools, names) {
+  const out = [];
+  const listed = new Set(names);
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  for (const name of listed) {
+    const t = byName.get(name);
+    if (!t) { out.push({ sev: 'error', target: name, msg: 'is listed as time-sensitive, but the server has no tool by that name' }); continue; }
+    if (!t.outputSchema || typeof t.outputSchema !== 'object') {
+      out.push({ sev: 'error', target: name, msg: 'is time-sensitive but has no outputSchema, so nothing promises the result says how old it is — declare one with a required source timestamp, such as "source_updated_at"' });
+      continue;
+    }
+    const props = schemaProperties(t.outputSchema);
+    const source = props.filter((p) => SOURCE_TIME_RE.test(p.name));
+    const good = source.find((p) => p.required && !canBeNull(p.schema));
+    if (!source.length) {
+      out.push({ sev: 'error', target: name, msg: 'is time-sensitive but its outputSchema has no source timestamp (when the source last changed the data, such as "source_updated_at" or "as_of"), so a stale result looks current' });
+    } else if (!good) {
+      const p = source[0];
+      out.push({ sev: 'error', target: name, msg: `output field "${p.path}" ${!p.required ? 'is optional' : 'can be null'}, so a result without its source time still passes — make it required and non-null, and have the tool fail rather than leave it out` });
+    }
+    if (!props.some((p) => FETCHED_TIME_RE.test(p.name))) {
+      out.push({ sev: 'warn', target: name, msg: 'outputSchema has no fetched-at time (such as "fetched_at"), so a cached copy can\'t be told from a fresh read' });
+    }
+  }
+  for (const t of tools) {
+    if (listed.has(t.name) || !t.outputSchema) continue;
+    const stale = schemaProperties(t.outputSchema).find((p) => STALE_FIELD_RE.test(p.name));
+    if (stale) out.push({ sev: 'info', target: t.name, msg: `returns "${stale.path}", which usually goes stale, but isn't listed as time-sensitive; an unlisted tool's results are treated as timeless — list it, or leave it out on purpose` });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------- descriptions
@@ -357,7 +449,7 @@ export function fixedValues(p) {
   const d = p.description ?? '';
   const piped = d.match(/(?:^|[\s(:])([a-z0-9_-]{1,24}(?:\s*\|\s*[a-z0-9_-]{1,24}){1,9})(?=$|[\s).,;])/i);
   if (piped) return piped[1].split('|').map((v) => v.trim());
-  const listed = d.match(/\b(?:one of|either|must be|should be|can be|valid values?(?: are)?|allowed values?(?: are)?|possible values?(?: are)?|options?(?: are)?|accepts?)\s*:?\s*((?:["'`][^"'`\s]{1,24}["'`](?:\s*(?:,|or|and|\/)\s*)*){2,10})/i);
+  const listed = d.match(/\b(?:one of|either|must be|should be|can be|valid values?(?: are)?|allowed values?(?: are)?|possible values?(?: are)?|options?(?: are)?|accepts?)\s*(?::\s*)?((?:["'`][^"'`\s]{1,24}["'`](?:(?:\s*(?:,|or|and|\/))+\s*)?){2,10})/i);
   if (listed) return [...listed[1].matchAll(/["'`]([^"'`\s]{1,24})["'`]/g)].map((m) => m[1]);
   return null;
 }
@@ -382,6 +474,43 @@ export function betterType(name, p) {
   if (last === 'email')
     return { sev: 'info', what: 'an email address', fix: 'add "format": "email"' };
   return null;
+}
+
+// Parameter descriptions repeated word for word across tools, at any depth of the input schemas.
+// Whitespace differences don't count. Only long descriptions on several tools are reported, and only
+// when the copies beyond the first add up to enough to matter, so a short "The user ID" is left alone.
+// @returns {{ text: string, chars: number, tools: number, extraChars: number, params: { tool: string, param: string }[] }[]}
+//   largest extraChars first
+export function repeatedParamDescriptions(tools) {
+  const groups = new Map();
+  const visit = (tool, node, path, depth) => {
+    if (!node || typeof node !== 'object' || depth > 20) return;
+    if (node.properties && typeof node.properties === 'object') {
+      for (const [n, p] of Object.entries(node.properties)) {
+        if (!p || typeof p !== 'object') continue;
+        const param = path ? `${path}.${n}` : n;
+        if (typeof p.description === 'string') {
+          const text = p.description.trim().replace(/\s+/g, ' ');
+          if (text.length >= REPEAT_MIN_CHARS) {
+            if (!groups.has(text)) groups.set(text, []);
+            groups.get(text).push({ tool: String(tool), param });
+          }
+        }
+        visit(tool, p, param, depth + 1);
+      }
+    }
+    for (const k of ['items', 'additionalProperties']) if (node[k] && typeof node[k] === 'object') visit(tool, node[k], path, depth + 1);
+    for (const k of ['anyOf', 'oneOf', 'allOf']) if (Array.isArray(node[k])) for (const x of node[k]) visit(tool, x, path, depth + 1);
+    for (const k of ['$defs', 'definitions']) if (node[k] && typeof node[k] === 'object') for (const x of Object.values(node[k])) visit(tool, x, path, depth + 1);
+  };
+  for (const t of tools) visit(t.name, t.inputSchema, '', 0);
+  const out = [];
+  for (const [text, params] of groups) {
+    const toolCount = new Set(params.map((p) => p.tool)).size;
+    const extraChars = text.length * (params.length - 1);
+    if (toolCount >= REPEAT_MIN_TOOLS && extraChars >= REPEAT_MIN_EXTRA_CHARS) out.push({ text, chars: text.length, tools: toolCount, extraChars, params });
+  }
+  return out.sort((a, b) => b.extraChars - a.extraChars);
 }
 
 // Pairs of tools a model could mix up:

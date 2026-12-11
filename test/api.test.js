@@ -226,3 +226,149 @@ test('rejects invalid requests', async () => {
   const unknownSession = await api('/sessions/does-not-exist/tools/list', {});
   assert.equal(unknownSession.status, 404);
 });
+
+// A raw request, so the path goes out exactly as written (fetch would tidy up "..").
+async function raw(pathname, { method = 'GET', headers = {}, body } = {}) {
+  const { request } = await import('node:http');
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port: PORT, path: pathname, method, headers: { Host: `127.0.0.1:${PORT}`, ...headers } }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+test('the page\'s files are served with their types, and nothing else is', async () => {
+  const { readdirSync } = await import('node:fs');
+  const types = { '.html': /^text\/html/, '.js': /^text\/javascript/, '.css': /^text\/css/ };
+  for (const name of readdirSync(path.join(root, 'public'))) {
+    const res = await raw(`/${name}`);
+    assert.equal(res.status, 200, name);
+    assert.match(res.headers['content-type'], types[path.extname(name)], name);
+    assert.equal(res.text, readFileSync(path.join(root, 'public', name), 'utf8'), name);
+  }
+  const home = await raw('/?from=test');
+  assert.equal(home.status, 200);
+  assert.equal(home.text, readFileSync(path.join(root, 'public/index.html'), 'utf8'));
+  const head = await raw('/app.js', { method: 'HEAD' });
+  assert.deepEqual([head.status, head.text], [200, '']);
+
+  for (const p of ['/../package.json', '/%2e%2e/package.json', '/..%2fpackage.json', '/%2e%2e%2fserver.js', '/public/app.js',
+    '//etc/passwd', '/server.js', '/package.json', '/.git/config', '/app.js/', '/app.js%00', '/APP.JS', '/index.html/..', '/\\..\\server.js']) {
+    const res = await raw(p);
+    assert.equal(res.status, 404, `${p} must not be served`);
+    assert.doesNotMatch(res.text, /"version"|import |root:/, p);
+  }
+  assert.equal((await raw('/app.js', { method: 'POST' })).status, 404);
+});
+
+test('request bodies: bad JSON, not an object, too large, and unknown routes get clear JSON errors', async () => {
+  const post = (body) => raw('/api/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body });
+  const bad = await post('{"transport":');
+  assert.deepEqual([bad.status, JSON.parse(bad.text).error], [400, 'Request body is not valid JSON']);
+  const list = await post('[1,2]');
+  assert.deepEqual([list.status, JSON.parse(list.text).error], [400, 'Request body must be a JSON object']);
+  const big = await post(JSON.stringify({ transport: 'stdio', pad: 'x'.repeat(11 * 1024 * 1024) }));
+  assert.deepEqual([big.status, JSON.parse(big.text).error], [413, 'Request body is larger than 10 MB']);
+  const empty = await post('');
+  assert.equal(empty.status, 400, 'no body: no transport');
+  const unknown = await raw('/api/nothing-here');
+  assert.deepEqual([unknown.status, JSON.parse(unknown.text).ok], [404, false]);
+  const wrongMethod = await raw('/api/sessions', { method: 'PUT' });
+  assert.equal(wrongMethod.status, 404);
+  const malformed = await raw('/api/sessions/%E0%A4%A/tools/list', { method: 'POST' });
+  assert.equal(malformed.status, 400);
+  assert.equal((await api('/info', undefined, 'GET')).status, 200, 'the server is still up');
+});
+
+// ---------- MCP 2026-07-28 ----------
+
+const modernFixture = path.join(root, 'test/fixtures/modern-server.js');
+
+// Reads the session's event stream until `match` returns true for an event, and returns that event.
+async function nextEvent(id, match, ms = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    const res = await fetch(`${BASE}/sessions/${id}/events`, { signal: controller.signal });
+    const reader = res.body.getReader();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('event stream ended');
+      buffer += new TextDecoder().decode(value);
+      const lines = buffer.split('\n\n');
+      buffer = lines.pop();
+      for (const line of lines) {
+        const event = JSON.parse(line.replace(/^data: /, ''));
+        if (match(event)) return event;
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
+test('2026-07-28: connects without initialize and reports the version', async () => {
+  const { json } = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [modernFixture, 'strict'] });
+  assert.equal(json.ok, true, json.error);
+  assert.equal(json.result.protocolVersion, '2026-07-28');
+  assert.equal(json.result.serverInfo.name, 'modern-fixture');
+  const id = json.result.id;
+
+  const tools = await api(`/sessions/${id}/tools/list`, {});
+  assert.deepEqual(tools.json.result.tools.map((t) => t.name), ['get_weather', 'book_table']);
+  const call = await api(`/sessions/${id}/tools/call`, { name: 'get_weather', arguments: { city: 'Oslo' } });
+  assert.deepEqual(call.json.result.structuredContent, { city: 'Oslo', celsius: 21 });
+  assert.equal(call.json.outputSchemaError, undefined);
+  assert.equal((await api(`/sessions/${id}/ping`)).json.ok, true, 'ping asks server/discover instead');
+
+  const sent = await nextEvent(id, (e) => e.type === 'rpc' && e.dir === 'out');
+  assert.notEqual(sent.msg.method, 'initialize');
+  await api(`/sessions/${id}`, undefined, 'DELETE');
+});
+
+test('2026-07-28: the log level chosen in the UI travels with each request', async () => {
+  const { json } = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [modernFixture] });
+  const id = json.result.id;
+  await api(`/sessions/${id}/tools/list`, {});
+  assert.equal((await api(`/sessions/${id}/logging/level`, { level: 'info' })).json.ok, true);
+  const log = nextEvent(id, (e) => e.type === 'log');
+  await api(`/sessions/${id}/tools/call`, { name: 'get_weather', arguments: { city: 'Pune' } });
+  assert.equal((await log).params.data, 'weather for Pune');
+  await api(`/sessions/${id}`, undefined, 'DELETE');
+});
+
+test('2026-07-28: a server that asks for input (input_required) gets the answer from the UI form', async () => {
+  const { json } = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [modernFixture] });
+  const id = json.result.id;
+  const asked = nextEvent(id, (e) => e.type === 'elicit');
+  const call = api(`/sessions/${id}/tools/call`, { name: 'book_table', arguments: {} });
+  const { reqId, params } = await asked;
+  assert.equal(params.message, 'How many people?');
+  await api(`/sessions/${id}/elicit/${reqId}`, { action: 'accept', content: { count: 4 } });
+  assert.equal((await call).json.result.content[0].text, 'Booked for 4');
+  await api(`/sessions/${id}`, undefined, 'DELETE');
+});
+
+test('protocol: auto falls back to initialize for a 2025 server, and a pinned version that the server lacks fails clearly', async () => {
+  const legacy = path.join(root, 'test/fixtures/smoke-server.js');
+  const auto = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [legacy] });
+  assert.equal(auto.json.result.protocolVersion, '2025-11-25');
+  await api(`/sessions/${auto.json.result.id}`, undefined, 'DELETE');
+
+  const pinned = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [legacy], protocol: '2026-07-28' });
+  assert.equal(pinned.json.ok, false);
+  assert.match(pinned.json.error, /did not offer pinned protocol version 2026-07-28/);
+
+  const old = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [modernFixture, 'strict'], protocol: '2025-11-25' });
+  assert.equal(old.json.ok, false);
+  assert.match(old.json.error, /Unsupported protocol version/i);
+
+  const bad = await api('/sessions', { transport: 'stdio', command: process.execPath, args: [legacy], protocol: '1999' });
+  assert.equal(bad.status, 400);
+});

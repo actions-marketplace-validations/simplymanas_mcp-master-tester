@@ -10,7 +10,7 @@ Thanks for helping! Every contribution counts, from typo fixes to new features. 
 
 ## Set up
 
-Requires Node.js 20+.
+Requires Node.js 20+. For a tour of the code before you start, read [How MCP Master Tester works](https://simplymanas.github.io/mcp-master-tester/how-it-works.html): the protocol from the server's side, then each part of the tester and the file that holds it.
 
 ```bash
 # Fork the repo on GitHub, then:
@@ -25,32 +25,44 @@ There's no build step. Edit a file and reload the browser (restart `npm start` a
 
 | File | What lives there |
 |---|---|
-| `cli.js` | Command line: starts the UI, or runs `lint` or `smoke` |
+| `cli.js` | Command line: starts the UI, or runs `lint`, `smoke`, `snapshot`, `diff`, `eval`, `registry`, `spec`, `record` or `stats`. The model API calls for `eval` live here |
 | `server.js` | Backend: sessions, transports, REST API, event stream |
 | `public/app.js` | UI logic: connection form, schema forms, results, log |
 | `public/theme.js` | Light/dark theme toggle |
 | `public/forms.js` | Argument forms built from a JSON Schema, as pure functions with no DOM access |
 | `public/lint.js` | Lint rules as pure functions, with no DOM access |
+| `public/hidden.js` | Text aimed at the model: invisible characters and phrases in tool definitions and results, as pure functions. Used by lint, smoke and the web UI |
+| `public/prompt.js` | Lint findings as a prompt for a coding agent (`lint --format prompt` and the Copy as fix prompt button), as pure functions |
 | `public/smoke.js` | Smoke test logic as pure functions: what runs, what is sent, how answers are judged |
+| `record.js` | `record`: passes a client's stdio session through to the server and saves each message to a file |
+| `public/stats.js` | Session statistics as pure functions over the protocol log's events: calls, failures, timings and result tokens per tool |
 | `public/config-import.js` | Turns a Claude Desktop, Cursor or VS Code config into profiles, as pure functions |
 | `public/diff.js` | The tool lockfile and how each change between two snapshots is graded, as pure functions |
-| `public/evals.js` | Tool-selection evals: the cases file, the tool list sent to the model, and grading, as pure functions. The API call is in `cli.js`, which loads the Anthropic SDK only inside `eval` |
+| `public/evals.js` | Tool-selection evals: the cases file, the tool list in each API's format, grading, and comparing runs, as pure functions. The API calls are in `cli.js`, which loads the Anthropic or OpenAI SDK only inside `eval` |
+| `public/spec.js` | The 2026-07-28 spec checks as pure functions over the recorded requests and answers. The requests themselves, including the ones that are wrong on purpose, are made in `cli.js` (`spec`) |
+| `public/protocol.js` | Which MCP protocol version to connect with (`--protocol` and the Protocol menu), turned into the SDK's client options |
+| `public/registry.js` | The server.json checks and the command a client builds from an entry, as pure functions. Shared with the scorecard |
 | `public/style.css` | Theme and layout |
 | `test/api.test.js` | Integration tests (Node's built-in test runner) |
 | `test/lint.test.js` | Unit tests for the lint rules |
 | `test/smoke.test.js` | Unit tests for the smoke test logic |
+| `test/stats.test.js` | Unit tests for the session statistics |
+| `test/record.test.js` | `record` with a real client and server, and `stats` reading the recording back |
 | `test/forms.test.js` | Unit tests that hostile schema text never becomes markup |
 | `test/package.test.js` | Weight budget: dependency list, package size and published files |
 | `test/cli.test.js` | Tests for `lint` and `smoke` from the command line |
 | `test/config-import.test.js` | Unit tests for config import, including that secret values are never kept |
 | `test/diff.test.js` | Unit tests for the lockfile and the breaking-change rules |
 | `test/evals.test.js` | Unit tests for eval cases and grading |
-| `test/eval-cli.test.js` | Tests for `eval` from the command line, against a fake Anthropic API (`test/fixtures/fake-anthropic.js`), so no key is needed |
+| `test/eval-cli.test.js` | Tests for `eval` from the command line, against a stand-in for the Anthropic and OpenAI APIs (`test/fixtures/fake-anthropic.js`), so no key is needed |
+| `test/registry.test.js` | Unit and command-line tests for the registry entry check |
+| `test/spec.test.js` | Unit and command-line tests for the 2026-07-28 spec check, over stdio and HTTP |
 | `test/action.test.js` | Tests for the GitHub Action's inputs, summary and outputs |
 | `test/scorecard.test.js` | Tests for the monthly scorecard, including an end-to-end run against the fixture servers |
 | `action.yml`, `action/run.mjs` | The GitHub Action (not in the npm package) |
-| `scorecard/` | The monthly scorecard (not in the npm package): `select.mjs` picks the servers from the registry and download counts, `scan.mjs` lists their tools inside the container in `Dockerfile`, `build.mjs` and `page.mjs` write `docs/scorecard/<date>.json` and `docs/scorecard.html`. Run by `.github/workflows/scorecard.yml` on the 1st of each month |
-| `test/fixtures/` | Small MCP servers the tests run against (not test files themselves) |
+| `Dockerfile`, `.dockerignore` | The container image for the command-line checks (not in the npm package). CI builds it and lints a fixture server inside it. `.github/workflows/image.yml` publishes it to GHCR on each release |
+| `scorecard/` | The monthly scorecard (not in the npm package): `select.mjs` picks the servers from the registry and download counts, `scan.mjs` lists their tools inside the container in `scorecard/Dockerfile`, `build.mjs` and `page.mjs` write `docs/scorecard/<date>.json` and `docs/scorecard.html`, and `already.mjs` stops a late scheduled run when the month already has a scorecard. Run by `.github/workflows/scorecard.yml` on the 1st of each month |
+| `test/fixtures/` | Small MCP servers the tests run against (not test files themselves). The 2025-protocol ones use `legacy-mcp.js`, a server with no dependencies, so CI can run them where only the tester's own packages are installed. `modern-server.js` speaks 2026-07-28, on the v2 server SDK. `raw-modern-server.js` speaks it by hand, over stdio or HTTP, and breaks any rule you name, for the spec tests |
 
 ### REST API
 
@@ -84,7 +96,7 @@ CI runs `npm test` on Node 20, 22, 24 and 26 for every pull request. Dependabot 
 
 ## Guidelines
 
-- **Keep it simple.** No build step, no frontend framework, and as few dependencies as possible. Plain JavaScript in the browser, Express on the backend.
+- **Keep it simple.** No build step, no frontend framework, and as few dependencies as possible. Plain JavaScript in the browser, Node's own `http` module on the backend.
 - **Keep it light.** `test/package.test.js` fails if a runtime dependency is added or the published package passes its size budget. If your change really needs more, raise the limit in the same pull request and explain why.
 - **One clear way to do things.** Don't add hidden fallbacks or duplicate code paths.
 - **Fail fast with clear errors.** Show the user what went wrong rather than hiding it.

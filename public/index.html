@@ -48,6 +48,9 @@
           <div id="headerRows" class="kv"></div>
         </div>
 
+        <label title="auto asks the server with server/discover (2026-07-28), and connects the 2025 way, with initialize, if it doesn't know it. A version connects with that version only.">Protocol
+          <select id="protocol"></select>
+        </label>
         </fieldset>
         <p class="hint conn-edit-hint" id="connEditHint" hidden>Edit the fields above and click Reconnect to apply them.</p>
         <div class="conn-actions">
@@ -72,6 +75,7 @@
         <button data-tab="prompts">Prompts <span class="count" id="cPrompts">0</span></button>
         <button data-tab="lint">Lint <span class="count" id="cLint">0</span></button>
         <button data-tab="smoke">Smoke <span class="count" id="cSmoke">–</span></button>
+        <button data-tab="stats" title="How this session used the tools">Stats <span class="count" id="cStats">0</span></button>
         <button data-tab="info">Server</button>
       </nav>
 
@@ -107,6 +111,7 @@
     </main>
   </div>
 
+  <input type="file" id="recordingFile" accept=".jsonl,.json,.txt" hidden />
   <dialog id="modal"><form method="dialog" id="modalForm"></form></dialog>
   <dialog id="aboutDialog" aria-labelledby="aboutTitle">
     <form method="dialog" class="about">

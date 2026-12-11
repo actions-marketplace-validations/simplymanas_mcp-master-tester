@@ -7,7 +7,7 @@
 [![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![GitHub stars](https://img.shields.io/github/stars/simplymanas/mcp-master-tester?style=social)](https://github.com/simplymanas/mcp-master-tester/stargazers)
 
-**Debug any [MCP](https://modelcontextprotocol.io) server in a local web UI, then guard it in CI with lint and a smoke test.**
+**Debug any [MCP](https://modelcontextprotocol.io) server in a local web UI, then guard it in CI with lint, a smoke test, a breaking-change diff, tool-selection evals and a registry entry check.**
 
 ```bash
 npx mcp-master-tester
@@ -17,9 +17,9 @@ npx mcp-master-tester
 
 Point it at a server, either a local command over stdio or a remote URL over Streamable HTTP or SSE. It lists the server's tools, resources and prompts and gives each one a form, so you can call it and see exactly what comes back, down to every JSON-RPC message. The same lint and smoke test run from the command line and as a [GitHub Action](#github-action).
 
-**[Website and docs](https://simplymanas.github.io/mcp-master-tester/)** · **[Tutorial](https://medium.com/simplymanas/testing-any-mcp-server-step-by-step-with-mcp-master-tester-5b5cf4c0cc35)** · **[Video](https://www.youtube.com/watch?v=XXQ25jPZsh0)** · **[Survey: how much context 28 MCP servers use](https://simplymanas.github.io/mcp-master-tester/survey.html)**
+**[Website and docs](https://simplymanas.github.io/mcp-master-tester/)** · **[Tutorial](https://medium.com/simplymanas/testing-any-mcp-server-step-by-step-with-mcp-master-tester-5b5cf4c0cc35)** · **[Video](https://www.youtube.com/watch?v=XXQ25jPZsh0)** · **[Monthly scorecard: what popular MCP servers send on every request](https://simplymanas.github.io/mcp-master-tester/scorecard.html)** · **[How it works](https://simplymanas.github.io/mcp-master-tester/how-it-works.html)**
 
-**New in 1.11:** `lint --tokenizer o200k` counts the [token budget](#token-budget) with OpenAI's tokenizer instead of estimating. 1.10 added the budget, which fails CI when your tool list grows past it, and shows where the size comes from. 1.9 added [tool-selection evals](#tool-selection-evals), to check that a model picks the right tool, and 1.8 [catching breaking changes](#breaking-changes) with a lockfile, and 1.6 the [GitHub Action](#github-action). Earlier changes are in the [CHANGELOG](CHANGELOG.md).
+**New in 1.15:** lint flags [text aimed at the model](#features) that a person reviewing a tool wouldn't see, such as a message in invisible characters or "don't tell the user"; `lint --format prompt` hands the findings to [a coding agent](#hand-the-findings-to-a-coding-agent) to fix; `record` and the Stats tab show [how a real session used the tools](#record-a-real-session); and the install is down to one dependency and 14 packages. 1.14 added MCP 2026-07-28 and the [`spec` check](#check-the-2026-07-28-rules), 1.13 the [registry entry check](#check-your-registry-entry), 1.11 and 1.10 added the [token budget](#token-budget), counted with OpenAI's tokenizer if you like, 1.9 [tool-selection evals](#tool-selection-evals), 1.8 [catching breaking changes](#breaking-changes) with a lockfile, and 1.6 the [GitHub Action](#github-action). Earlier changes are in the [CHANGELOG](CHANGELOG.md).
 
 Open source and looking for collaborators: see [Contributing](#contributing), first-timers welcome. If it's useful to you, a [star on GitHub](https://github.com/simplymanas/mcp-master-tester) helps other people find it.
 
@@ -28,9 +28,12 @@ Open source and looking for collaborators: see [Contributing](#contributing), fi
 ## Features
 
 - **Every transport:** stdio, Streamable HTTP and SSE. The Node backend proxies all traffic, so remote servers don't hit browser CORS limits.
+- **Record a real session:** `record` sits between a client such as Claude Code and a stdio server, and `stats` shows how the session used the tools: calls, failures, timings, the tokens each tool's results add, and the tools never called. See [Record a real session](#record-a-real-session).
+- **Spec check for 2026-07-28:** `spec` checks that a server follows the new version's rules (`server/discover`, `resultType`, cache hints, how it rejects a wrong version, method or header), with no tool called. See [Check the 2026-07-28 rules](#check-the-2026-07-28-rules).
+- **Every protocol version, including 2026-07-28:** it asks the server with `server/discover` first and connects without the old `initialize` handshake when the server supports 2026-07-28, and the 2025 way when it doesn't. Pick one version instead to check that your server supports it. See [Protocol versions](#protocol-versions).
 - **Connection panel:** shows whether you're connected:
   - Not connected, Connecting… or Connected
-  - when connected: the server's name and version, the transport, the command or URL, and the pid
+  - when connected: the server's name and version, the transport, the command or URL, the pid and the protocol version
   - edit any field and click **Reconnect** to apply it
   - one connection attempt runs at a time
   - closing or reloading the tab ends the session and stops the server process
@@ -66,16 +69,25 @@ Open source and looking for collaborators: see [Contributing](#contributing), fi
     - free-form strings that list fixed values (should be an enum)
     - strings that should be typed (booleans, numbers, dates, URLs, emails)
     - enums and strings that give no example
+    - the same long description pasted into many tools (it's sent once per tool, on every request)
   - **Naming:** non-snake_case names, and names that break the server's own convention
   - **Annotations:** missing readOnly/destructive hints, and tools marked read-only whose name says they change something (`cancel_booking`) or that are marked destructive too
   - **Output size:** list/search tools with no limit or pagination parameter
+  - **Text aimed at the model:** what a person reviewing the tool wouldn't see or wouldn't expect a tool to say, in names, titles, descriptions and every string in the input and output schemas:
+    - invisible Unicode tag characters that spell out a message are an error, and the finding shows what they say
+    - bidirectional controls, zero-width characters, hidden variation selectors and control characters such as terminal escape codes are warnings
+    - so are "ignore previous instructions", "don't tell the user", `<IMPORTANT>`-style tags, rules for other tools, HTML comments, and mentions of SSH keys or cloud credentials files
+    - the patterns are narrow, to keep false alarms rare (none in the 335 tools of the [survey](https://simplymanas.github.io/mcp-master-tester/survey.html)), so a clean result is not proof that a server is safe
   - **From real calls:**
     - a badge and a warning when a result is over ~10k tokens
     - a badge and a warning when an `isError` result has no useful message for the model to recover from
-  - **The tab count** shows errors + warnings, coloured by the worst one, followed by the info findings in muted text. For example, `2 · 14`
-  - **Copy as Markdown** puts the report on the clipboard as a table, for an issue or a pull request means 2 errors or warnings and 14 info suggestions.
+    - a badge and a warning when a result carries text aimed at the model
+  - **The tab count** shows errors + warnings, coloured by the worst one, followed by the info findings in muted text. For example, `2 · 14` means 2 errors or warnings and 14 info suggestions.
+  - **Copy as Markdown** puts the report on the clipboard as a table, for an issue or a pull request.
+  - **Copy as fix prompt** puts the findings on the clipboard as instructions for a coding agent such as Claude Code, Cursor or Copilot: each finding, the tool's definition as the server sent it, and the command that checks again. See [Hand the findings to a coding agent](#hand-the-findings-to-a-coding-agent).
 - **Smoke test:** the **Smoke** tab calls every read-only tool once and shows which ones pass:
   - it fails a tool that doesn't answer in time, crashes the server, throws a protocol error, or returns a result that breaks its `outputSchema`
+  - it warns about a result that carries text aimed at the model, such as "ignore all previous instructions" or invisible characters
   - arguments come from your last run of the tool in this session, else from the schema's defaults, examples and enums, else they are made up (and an error for a made-up value is a warning, not a failure)
   - tools that may change data are left out unless you tick the box, and it asks before running them. That means tools not marked read-only, and tools marked read-only but named like a write (`cancel_booking`)
   - click a result to open the tool with the arguments sent and the full result
@@ -85,24 +97,30 @@ Open source and looking for collaborators: see [Contributing](#contributing), fi
   - the server's stderr
   - `notifications/message` log entries
   - a `logging/setLevel` control, available when the server declares the `logging` capability (otherwise it reads "no logging support")
+- **Session stats:** the **Stats** tab shows how the session used the tools, from the same traffic as the protocol log:
+  - tool calls, failures and request → response time per tool (median and 95th percentile)
+  - the tokens each tool's results add to the context, on average and at most, next to what the tool definitions cost on every request (as a share of a 200k window)
+  - the tools never called, and what their definitions cost
+  - every request by method, with a **Reset** to count from now. Nothing is stored or sent anywhere.
+  - **Open a recording** shows a session saved by [`record`](#record-a-real-session) the same way, read in the browser only
 - **Breaking changes:** a [lockfile](#breaking-changes) of your tools, and `diff` in CI to flag what would break callers.
 - **Profiles:** saved in your browser. Secrets are never stored, so the app asks for them when you connect. **Import** turns the `mcpServers` JSON from Claude Desktop, Cursor or VS Code into profiles, leaving out secret values.
-- **No build step:** Express on the backend and plain JavaScript in the browser. Light and dark themes follow your system setting, or pick one with the button at the top right; the choice is remembered. The ⓘ button next to it shows the version and project links, and the layout works on phone-sized screens.
+- **No build step:** Node's own `http` module on the backend and plain JavaScript in the browser. Light and dark themes follow your system setting, or pick one with the button at the top right; the choice is remembered. The ⓘ button next to it shows the version and project links, and the layout works on phone-sized screens.
 
 ## Lightweight
 
 Staying small is a goal of this project, and the test suite enforces it.
 
-| | MCP Master Tester 1.4.0 | MCP Inspector 2.15.0 |
+| | MCP Master Tester 1.15.0 | MCP Inspector 2.15.0 |
 |---|---|---|
-| Runtime dependencies | 2 | 22 |
-| Packages installed | 96 | 121 |
-| Size on disk after install | 27 MB | 100 MB |
-| The package itself, unpacked | 173 kB | 6.6 MB |
+| Runtime dependencies | 1 | 22 |
+| Packages installed | 14 | 121 |
+| Size on disk after install | 18 MB | 100 MB |
+| The package itself, unpacked | 392 kB | 6.6 MB |
 
-Measured on 2026-11-12 with `npm install <package>` in an empty folder on macOS. The two tools differ in scope, so this compares install weight only.
+Measured with `npm install <package>` in an empty folder on macOS: MCP Master Tester on 2026-12-06 (from the 1.15.0 package before release), MCP Inspector on 2026-11-12. The two tools differ in scope, so this compares install weight only.
 
-- **Two dependencies:** the official MCP SDK and Express. (`eval` also needs the Anthropic SDK, installed only when you use it.) Nearly all of the 27 MB is the SDK's own dependency tree; this project's code is a 70 kB download.
+- **One dependency:** the official MCP SDK. The web UI's server uses Node's own `http` module. (`eval` also needs the Anthropic or OpenAI SDK, and `lint --tokenizer o200k` needs gpt-tokenizer, each installed only when you use it.) Nearly all of the 18 MB is the SDK and the schema library it uses; this project's code is a 122 kB download.
 - **No build step, no frontend framework, no install scripts.**
 - **Nothing loads from the internet:** no CDN, fonts or analytics. The page's Content-Security-Policy blocks it.
 - **A weight budget in the tests** (`test/package.test.js`): a pull request that adds a dependency or pushes the package past its size limit fails CI.
@@ -139,6 +157,40 @@ npm start
 Open **http://127.0.0.1:6280** and click **Connect**. The default fields launch the reference server (`npx -y @modelcontextprotocol/server-everything`), which uses every feature above.
 
 Requires **Node.js 20+**. To use a different port, set `PORT`, for example `PORT=7000 npx mcp-master-tester`. If the port is already taken, it says so and exits instead of starting.
+
+### Run in Docker
+
+The image is published to GitHub Container Registry with every release, so you can run the CLI checks without installing Node, for example in a CI system other than GitHub Actions. Lint a remote server:
+
+```bash
+docker run --rm ghcr.io/simplymanas/mcp-master-tester lint --url https://example.com/mcp --header "Authorization: Bearer $TOKEN"
+```
+
+Lint a local stdio server by mounting its folder into the container, and running there with `-w`:
+
+```bash
+docker run --rm -v "$PWD:/server:ro" -w /server ghcr.io/simplymanas/mcp-master-tester lint -- node dist/index.js
+```
+
+`latest` is the newest release. To stay on one version, add a tag: `ghcr.io/simplymanas/mcp-master-tester:1.15` follows the 1.15 releases, and `:1.15.0` never changes. The image is built for `linux/amd64` and `linux/arm64`, so it also runs on Apple Silicon.
+
+The container runs the server with Node 22 on Alpine Linux and the `node_modules` in that folder, so run `npm install` there first. If the server has native add-ons and you installed on macOS or Windows, those won't load in the container: install inside it instead, or lint the server over HTTP. The image has Node only, so servers started with `uvx` or `python` need their own image.
+
+`smoke` and `diff` work the same way, and with `-w` they find `mcp-tools.lock.json` and the other files in your folder. `snapshot` writes the lockfile, so leave `:ro` off for it.
+
+Not in the image: `eval`, which needs the Anthropic or OpenAI SDK, and `--tokenizer o200k`, which needs gpt-tokenizer. Run those with `npx`.
+
+The web UI listens on `127.0.0.1` only, on purpose: it can start commands on the machine it runs on. Inside a container that address is the container's own loopback, so a published port cannot reach it, and the image is not meant to serve the UI. Run the UI on your own machine with `npx mcp-master-tester`, and keep the default host.
+
+#### Build it yourself
+
+The repository has a `Dockerfile`. Build the image once from a checkout:
+
+```bash
+docker build -t mcp-master-tester .
+```
+
+Then use `mcp-master-tester` in place of `ghcr.io/simplymanas/mcp-master-tester` in the commands above.
 
 ## GitHub Action
 
@@ -181,7 +233,8 @@ A remote server, with only lint, failing on warnings:
 | `command` | Command that starts a stdio server, e.g. `node dist/index.js`. Split on spaces and run without a shell; use a script if an argument has a space in it. |
 | `url`, `sse`, `headers` | A remote server instead: its URL, `sse: true` for the legacy transport, and one `Name: value` header per line |
 | `env`, `cwd` | One `KEY=VALUE` per line for a stdio server, and its working directory. The server doesn't see the step's `env:`, apart from `PATH`, `HOME` and a few others, so put what it needs here. |
-| `checks` | Any of `lint`, `smoke`, `diff`, `eval`. Left empty: `lint` and `smoke`, plus `diff` when the lockfile exists, plus `eval` when the cases file exists and `anthropic-api-key` is set |
+| `checks` | Any of `lint`, `smoke`, `diff`, `eval`, `registry`, `spec`. Left empty: `lint` and `smoke`, plus `diff` when the lockfile exists, plus `eval` when the cases file exists and `anthropic-api-key` is set. `registry` and [`spec`](#check-the-2026-07-28-rules) run only when listed. |
+| `spec-fail-on` | For `spec`: `error` (default, a MUST the server breaks), `warn` (a SHOULD), `info` or `never` |
 | `lockfile`, `diff-fail-on` | For `diff`: the lockfile (default `mcp-tools.lock.json`), and `breaking` (default), `warn`, `info` or `never` |
 | `lint-fail-on` | `error` (default), `warn`, `info` or `never` |
 | `max-tokens`, `max-tool-tokens` | A [token budget](#token-budget) for the whole tool list, and for any one tool. lint fails when either is exceeded. |
@@ -191,12 +244,13 @@ A remote server, with only lint, failing on warnings:
 | `skip`, `all`, `args` | Leave tools out; also run tools that aren't clearly read-only; a JSON file of arguments. As in the [smoke test](#smoke-test-in-ci). |
 | `anthropic-api-key`, `eval-cases` | For `eval`: a key from your secrets, and the cases file (default `mcp-evals.json`). Also `eval-model`, `eval-effort`, `eval-pass-rate` and `eval-fail-on`, as in [evals](#tool-selection-evals). |
 | `timeout` | Milliseconds for connecting, listing tools, or one tool call (default 30000) |
+| `protocol` | `auto` (default) or one [protocol version](#protocol-versions) the server must support, such as `2026-07-28` |
 
-The outputs `lint`, `smoke`, `diff` and `eval` are `passed`, `failed`, `error` (it couldn't run) or `skipped`. Every check runs even when an earlier one fails, and the step fails if any does.
+The outputs `lint`, `smoke`, `diff`, `eval`, `registry` and `spec` are `passed`, `failed`, `error` (it couldn't run) or `skipped`. Every check runs even when an earlier one fails, and the step fails if any does.
 
 By default the smoke test only calls tools marked read-only, with made-up arguments. If the server in CI holds anything you care about, list the tools to run in `tools`.
 
-`@v1` follows the latest 1.x release. To stay on one version, use `@v1.11.0` or a commit SHA.
+`@v1` follows the latest 1.x release. To stay on one version, use `@v1.15.0` or a commit SHA.
 
 ## Lint in CI
 
@@ -227,12 +281,13 @@ Parameters: 6 of 31 have no description
 | Option | What it does |
 |---|---|
 | `--fail-on <level>` | Exit 1 at `error` (default), `warn` or `info` findings, or `never` |
-| `--format <format>` | `text` (default), `json`, or `github` for GitHub Actions annotations |
+| `--format <format>` | `text` (default), `json`, `github` for GitHub Actions annotations, or `prompt` for a [coding agent](#hand-the-findings-to-a-coding-agent) |
 | `--show-info` | List info findings too (they're always counted) |
 | `--max-tokens <n>`, `--max-tool-tokens <n>` | A [token budget](#token-budget) for the whole tool list, and for any one tool. Over it is an error. |
 | `--tokenizer <name>` | `estimate` (default) or `o200k`: how to count tokens for the size and the budgets. See [Token budget](#token-budget). |
 | `--env KEY=VALUE`, `--cwd <dir>` | Environment and working directory for a stdio server |
 | `--url <url>`, `--sse`, `--header "Name: value"` | Connect to a remote server |
+| `--protocol <version>` | `auto` (default) or one [protocol version](#protocol-versions) the server must support, such as `2026-07-28` |
 | `--timeout <ms>` | Give up after this long (default 30000) |
 
 Exit codes: `0` passed, `1` findings at or above `--fail-on`, `2` the server couldn't be started or reached, or the options were wrong. If a stdio server crashes on start, its stderr is printed.
@@ -246,6 +301,18 @@ Exit codes: `0` passed, `1` findings at or above `--fail-on`, `2` the server cou
 
 With `--format github`, each finding shows up as an annotation on the workflow run.
 
+### Hand the findings to a coding agent
+
+`--format prompt` prints the findings as a prompt for a coding agent such as Claude Code, Cursor or Copilot. Run it in your server's repository and paste the output in, or save it to a file:
+
+```bash
+npx mcp-master-tester lint --format prompt -- node dist/index.js > lint-fixes.md
+```
+
+The prompt groups the findings by tool, errors first, and shows each tool's definition as the server sent it, so the agent can find the code that builds it. It tells the agent not to rename tools (a rename breaks clients) and ends with the lint command that checks again, with the same options. Header values and environment variables are left out of that command, because they often hold tokens. Info findings are left out unless you add `--show-info`. The exit code is the same as with any other format. The web UI's Lint tab has the same prompt on a **Copy as fix prompt** button.
+
+The definitions come from the server, so the prompt marks them as data to fix, not instructions to follow, and writes every invisible or control character as a `\u` escape. A hidden message can't reach the agent unseen, and you can see it too. Read the prompt before you hand it over, as you would anything you paste into an agent.
+
 ### Token budget
 
 A client sends your whole tool list to the model with every request, so it's worth knowing when it grows. Lint warns at about 10,000 tokens. With a budget of your own, going over it is an error, so CI fails and each new tool becomes a decision rather than something that just happens:
@@ -258,7 +325,7 @@ npx mcp-master-tester lint --max-tokens 6000 --max-tool-tokens 800 -- node dist/
   error  search_mail  all 14 tool definitions add up to ~6,420 tokens, over the budget of 6,000; largest: search_mail ~910, …
 ```
 
-The summary under the findings says where the size comes from (descriptions, input schemas, output schemas) and names the largest tools, so you know what to trim first. In the GitHub Action, set `max-tokens` and `max-tool-tokens`.
+The summary under the findings says where the size comes from (descriptions, input schemas, output schemas) and names the largest tools, so you know what to trim first. In the GitHub Action, set `max-tokens` and `max-tool-tokens`. Ways to get under a budget, and what each costs, are in [Shrinking an MCP tool list](https://simplymanas.github.io/mcp-master-tester/shrink-tool-list.html).
 
 By default tokens are estimated as the characters of each tool definition, as compact JSON, divided by four. Real tokenizers usually count somewhat fewer: about 13% fewer across the servers in the [survey](https://simplymanas.github.io/mcp-master-tester/survey.html). For exact counts, use `--tokenizer o200k` (OpenAI's tokenizer, the one the monthly [scorecard](https://simplymanas.github.io/mcp-master-tester/scorecard.html) counts with, so the two agree). It needs the `gpt-tokenizer` package, which isn't installed with MCP Master Tester:
 
@@ -267,6 +334,22 @@ npx -p mcp-master-tester -p gpt-tokenizer mcp-master-tester lint --tokenizer o20
 ```
 
 Or add it to your project with `npm install --save-dev gpt-tokenizer`. In the GitHub Action, set `tokenizer: o200k` and the action installs it. Anthropic doesn't publish a tokenizer for current Claude models, so Claude's count will differ a little from either.
+
+### Time-sensitive tools
+
+A price, a stock level or an order status goes stale, and an agent can't tell a result from an hour ago from one fetched now unless the result says so. MCP results carry no HTTP headers, so the time has to be in the result, and only the output schema can promise it's there. List your time-sensitive tools, and lint fails unless each one's output schema has a source timestamp that's required and can't be null:
+
+```bash
+npx mcp-master-tester lint --time-sensitive get_price,get_stock -- node dist/index.js
+```
+
+```text
+  error  get_price  output field "as_of" can be null, so a result without its source time still passes — make it required and non-null, and have the tool fail rather than leave it out
+  warn   get_price  outputSchema has no fetched-at time (such as "fetched_at"), so a cached copy can't be told from a fresh read
+  info   get_quote  returns "price", which usually goes stale, but isn't listed as time-sensitive; ...
+```
+
+A source timestamp is a field such as `source_updated_at`, `updated_at`, `last_modified` or `as_of`, at any depth. A tool you didn't list but that returns prices, statuses or stock levels gets an info finding, since an unlisted tool is treated as timeless. In the GitHub Action, set `time-sensitive-tools`.
 
 ## Smoke test in CI
 
@@ -319,7 +402,7 @@ npx mcp-master-tester smoke --args smoke.json -- node dist/index.js
 | `--fail-on <level>` | Exit 1 on `fail` (default), also on `warn`, also on `skip` (a tool went untested and you didn't leave it out yourself), or `never` |
 | `--timeout <ms>` | How long each tool may take (default 30000) |
 
-`--format`, `--env`, `--cwd`, `--url`, `--sse` and `--header` work as they do for `lint`, and so do the exit codes. A misspelt tool name in `--tool`, `--skip` or the `--args` file is an error (exit 2), so a renamed tool can't quietly drop out of the test.
+`--format`, `--env`, `--cwd`, `--url`, `--sse`, `--header` and `--protocol` work as they do for `lint` (except `--format prompt`, which only `lint` has), and so do the exit codes. A misspelt tool name in `--tool`, `--skip` or the `--args` file is an error (exit 2), so a renamed tool can't quietly drop out of the test.
 
 In GitHub Actions, the [action](#github-action) runs it for you.
 
@@ -348,6 +431,8 @@ npx mcp-master-tester diff -- node dist/index.js       # in CI: exit 1 on a brea
 `--fail-on breaking` is the default; `warn`, `info` and `never` are the others. `--lock <file>` reads another lockfile, and `snapshot --out <file>` writes one. When a change is intended, run `snapshot` again and commit the new lockfile in the same pull request. The [GitHub Action](#github-action) runs `diff` by itself once `mcp-tools.lock.json` is in the repo.
 
 The lockfile has no dates or server version, so it only changes when the tools do.
+
+It works on servers you depend on but don't own, too: a scheduled `diff --fail-on info` names any tool a server update adds before it reaches your agents ([recipe](https://simplymanas.github.io/mcp-master-tester/guide.html#diff-upstream)).
 
 ## Tool-selection evals
 
@@ -381,7 +466,178 @@ Each case is one request to the Anthropic API, with your server's real tool list
 
 - `--model` picks the model (default `claude-opus-5-5`, or `"model"` in the cases file); `--effort` sets its effort.
 - Models vary a little between runs, so `--pass-rate 90` passes when 90% of cases do. `--fail-on never` only reports.
-- The Anthropic SDK is installed only for `eval`, so everything else keeps two dependencies: use `npx -p` as above, or `npm install --save-dev @anthropic-ai/sdk`. The [GitHub Action](#github-action) installs it for you.
+- The Anthropic SDK is installed only for `eval`, so everything else keeps one dependency: use `npx -p` as above, or `npm install --save-dev @anthropic-ai/sdk`. The [GitHub Action](#github-action) installs it for you.
+
+### Compare models, and add other servers' tools
+
+A confusable pair can trip one model and not another. Give `--model` more than once, and each case runs on each model; prefix OpenAI models with `openai:`. The report gives each model's pass rate and lists the cases where they differ:
+
+```bash
+npx -p mcp-master-tester -p @anthropic-ai/sdk -p openai mcp-master-tester eval \
+  --model claude-opus-5-5 --model openai:<model> -- node dist/index.js
+```
+
+```text
+Compared:
+  claude-opus-5-5   12 of 12 passed (100%)
+  openai:<model>    10 of 12 passed (83%)
+
+Different results on 2 cases:
+  find_user  Find the user with email ana@example.com
+               claude-opus-5-5: pass
+               openai:<model>: called "get_user"
+```
+
+In a real agent, your tools sit next to other servers' tools. `--with other.lock.json` adds another server's tool list, saved with `snapshot --out other.lock.json`, and runs every case with and without it, so you can see whether a larger list changes the model's choice. A pick of the other server's look-alike is reported under its own name (`other.lock.json/search`) and fails the case.
+
+Each extra model or `--with` multiplies the requests, and each request is billed. OpenAI models need `OPENAI_API_KEY` and the `openai` package (`npx -p openai`, or `npm install --save-dev openai`). `OPENAI_BASE_URL` points it at any API compatible with OpenAI's Chat Completions, such as a local model server. `--effort` applies to Claude models only. In the GitHub Action, set `eval-model` to a comma-separated list, `openai-api-key`, and `eval-with`.
+
+## Check your registry entry
+
+Publishing to the [official MCP Registry](https://registry.modelcontextprotocol.io) means writing a `server.json`, and clients build the command that starts your server from it. An entry can pass the registry's validation and still give a command that doesn't start the server. `registry` checks the file the way the registry's schema defines it, and shows the command clients will run:
+
+```bash
+npx mcp-master-tester registry server.json --start
+npx mcp-master-tester registry --name io.github.you/your-server   # an entry already published
+```
+
+```text
+  error  packages[0] firebase-tools  "runtimeArguments" go to npx, before the package, so "mcp" is read as the
+                                     package to run (the command is: npx -y mcp firebase-tools@14.27.0).
+                                     Arguments for the server itself belong in "packageArguments".
+
+How a client runs it:
+  packages[0] firebase-tools  npx -y mcp firebase-tools@14.27.0
+```
+
+It checks the fields the registry requires (a reverse-DNS `name`, a `description` of 100 characters or fewer, an exact `version`, not a range) and the mistakes that break installs:
+- arguments for the server put in `runtimeArguments`, which go to `npx` or `uvx` instead
+- a positional argument with only a `valueHint`, which clients leave off the command
+- a missing `runtimeHint`, or one for the wrong kind of package
+- a secret with a default every user gets
+- `{placeholders}` with nothing to fill them
+- remote URLs that aren't https
+
+`--start` runs each npm and PyPI package, and connects to each remote, exactly as the entry says, and lists the tools. It runs the package, so use it on your own servers or ones you trust. It never starts a command that would run a different package from the one named. Pass any keys a server needs with `--env` or `--header`. In the [GitHub Action](#github-action), add `registry` to `checks`; it needs no `command` or `url`.
+
+## Check the 2026-07-28 rules
+
+Protocol version 2026-07-28 adds rules a server has to follow: answer `server/discover`, put `resultType` on every result and cache hints on the list results, reject a version or method it doesn't support with the right error, and, over HTTP, reject a request whose headers contradict its body. Servers built on an SDK that supports 2026-07-28 mostly get these right; a server written by hand, or one behind a gateway, may not. `spec` checks them:
+
+```bash
+npx mcp-master-tester spec -- node dist/index.js
+npx mcp-master-tester spec --url http://localhost:3000/mcp
+```
+
+```text
+mcp-master-tester spec · my-server v1.2.0 · Streamable HTTP · protocol 2026-07-28
+
+  error  tools/list  result has no ttlMs and no cacheScope. Add ttlMs (how many milliseconds a client
+                     may reuse it; 0 for never) and cacheScope ("private" if it differs per user).
+  error  headers     accepted a request whose Mcp-Method header ("tools/list") contradicts its body
+                     ("server/discover"). Check the Mcp-Method, Mcp-Name and MCP-Protocol-Version
+                     headers against the body, and reject a mismatch.
+
+Checked against 2026-07-28 with 10 requests; no tool was called.
+✖ failed: 2 errors, 0 warnings, 0 info. Failing on: error.
+```
+
+It calls no tools. It asks what any client would (`server/discover`, and each list the server declares, `tools/list` twice), then sends a few requests that are wrong on purpose, to see that the server rejects them. None of them can change anything:
+- a request for protocol version `1999-01-01`
+- a method that doesn't exist
+- a resource that doesn't exist
+- over HTTP, a request whose `Mcp-Method` header says `tools/list` while its body says `server/discover`
+
+On stdio these go to a second copy of the server, so the version probe is the first thing it hears, as it would be from a client with a version the server lacks.
+
+| Rule | Level | From the spec |
+|---|---|---|
+| The server supports 2026-07-28 | error | Versioning |
+| `server/discover` answers with `supportedVersions` and `capabilities` | error | Discovery (MUST) |
+| `server/discover` names the server in `_meta` `io.modelcontextprotocol/serverInfo` | warn | Discovery (SHOULD) |
+| Every result has `resultType` | error | Results (MUST) |
+| `server/discover`, the list results and `resources/read` carry `ttlMs` (0 or more) and `cacheScope` (`public` or `private`) | error | Caching (MUST) |
+| `tools/list` comes back the same, in the same order, when asked twice | warn | Tools (SHOULD) |
+| An unsupported version gets `-32022` with `data.supported`, and HTTP 400 | error | Versioning, Streamable HTTP (MUST) |
+| An unknown method gets `-32601`, and HTTP 404 | error | Streamable HTTP (MUST) |
+| A header that contradicts the body gets HTTP 400 and `-32020` (HeaderMismatch) | error | Streamable HTTP (MUST) |
+| A missing resource gets `-32602`, not the older `-32002` | warn | Resources |
+| No `notifications/message` unless the request asked for a log level | error | Logging (MUST NOT) |
+| No `Mcp-Session-Id` header | warn | Streamable HTTP |
+| Deprecated features in use: the `logging` capability, the HTTP+SSE transport | info | Deprecated |
+
+A server that speaks only 2025 versions gets a single error saying so; `--fail-on never` reports without failing. `--fail-on warn` also fails on the SHOULD rules. In the [GitHub Action](#github-action), add `spec` to `checks`.
+
+`spec` covers what a server author most often gets wrong, with a fix for each, on stdio as well as HTTP. For a full conformance run over HTTP, the MCP project's own [conformance suite](https://github.com/modelcontextprotocol/conformance) tests many more scenarios.
+
+## Record a real session
+
+Lint sees the tool definitions; a real session shows what a model does with them. `record` sits between a client (Claude Code, Cursor, Claude Desktop) and a stdio server: it passes every message through unchanged and saves each one to a file. Put it in front of the server's command in the client's config:
+
+```json
+{
+  "mcpServers": {
+    "my-server": {
+      "command": "npx",
+      "args": ["-y", "mcp-master-tester", "record", "--", "node", "/path/to/dist/index.js"]
+    }
+  }
+}
+```
+
+Use the client as usual. Each session goes to a new file in `~/.mcp-master-tester/recordings/`, and the path is printed on stderr. With `--out <file>`, every session is added to that one file, and `stats` adds them up and says how many there were. Then:
+
+```bash
+npx mcp-master-tester stats ~/.mcp-master-tester/recordings/2026-12-05-140212-node-index.jsonl
+```
+
+```text
+mcp-master-tester stats · 2026-12-05-140212-node-index.jsonl
+my-server 1.4.0 · protocol 2025-11-25 · 38 min · 214 requests
+
+Tool calls:       212, 9 failed
+Tool definitions: ~41,200 tokens (21% of a 200k window), on every model request
+Tool results:     ~186,000 tokens (93% of a 200k window), added once each
+
+Tool            Calls  Failed  p50 / p95 ms  Avg tokens  Largest
+search_issues      64       0     220 / 900     ~4,100   ~9,800
+get_issue          58       2      90 / 310     ~1,200   ~3,400
+
+Not called (27 of 41), ~12,300 tokens of definitions on every request:
+  archive_issue, admin_set_role, ...
+```
+
+- **Tool results fill the context too.** Lint never sees them; here each tool's average and largest result shows which tools need a smaller answer, a limit or a fields parameter.
+- **Tools never called** still cost their definitions on every request. They are the first to leave out of a client's allowlist.
+- **Lines that aren't JSON-RPC** are counted: a server that prints anything else to stdout can break its client.
+- **A recording is treated as untrusted** when read, by `stats` and the web UI alike, so a file someone sends you can't break either. Values of the wrong type are left out.
+- `--format json` gives the same numbers for a script. In the web UI, the **Stats** tab opens the same file with **Open a recording**, and shows the live session's numbers the same way.
+
+The file holds what the client and server exchanged, real data included. It is created readable by you only, values of arguments named like keys or tokens are masked in its first line, and nothing is ever sent anywhere: delete the file when you're done. `record` works with stdio servers; for a remote server, connect the web UI to it and use the Stats tab.
+
+## Alternatives
+
+Two other tools cover parts of the same ground, and they work well alongside this one. As of 3 December 2026, going by each project's own documentation:
+
+| | [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) (official) | [QAmcp](https://qamcp.dev) | MCP Master Tester |
+|---|---|---|---|
+| Call tools by hand | Web UI and a terminal UI | No; it points to the Inspector for this | Web UI |
+| Command line for CI | Yes, with JSON output and a strict schema check | Yes, plus a pre-commit hook | Yes, with text, JSON or GitHub annotations |
+| GitHub Action | — | Yes, fails under a score | Yes, runs every check below |
+| Sign in with OAuth | Yes | Checks the login flow | No: pass a token as a header |
+| A score out of 100 | — | Yes, from fixed weighted checks | No: findings with a severity |
+| Security checks on what tools say and return | — | Yes: hidden instructions, leaked secrets | Yes: hidden characters and instructions aimed at the model, in definitions and results; no secret scanning |
+| Calls tools automatically | Only the ones you name | Read-only ones | Read-only ones, holding back any whose name says they write |
+| Size of the tool list in tokens | — | A tip, not scored | Measured, with a budget that fails CI |
+| Tool definitions linted | Schema portability (`--strict`) | Descriptions and safety labels | Spec, descriptions, look-alike tools, labels, parameters, size, hidden instructions |
+| Changes between versions | — | Reports tool changes since the last run, can fail CI | Lockfile diff that grades each change as breaking, warning or additive |
+| Does a model pick the right tool | — | — | `eval`, with Claude, OpenAI or a compatible local model |
+| Registry entry (server.json) | — | — | `registry`, and the command clients would run |
+| Hosted test and uptime monitoring | — | Yes, with paid plans | No: everything runs on your machine or in your CI |
+
+— means the project's documentation doesn't mention it. If anything here is wrong or out of date, please [open an issue](https://github.com/simplymanas/mcp-master-tester/issues) and I'll fix it.
+
+In short: the Inspector is the reference client, with OAuth and the newest protocol features. QAmcp gives a quick score with security checks, and monitors a deployed server. MCP Master Tester is for the server you're building: the questions a model's point of view raises (how big, how clear, will it pick the right tool) and the changes a pull request makes.
 
 ## Connecting to servers
 
@@ -395,21 +651,38 @@ Each case is one request to the Anthropic API, with your server's real tool list
 
 Shortcut: <kbd>Ctrl</kbd>/<kbd>⌘</kbd> + <kbd>Enter</kbd> runs the selected tool, prompt or resource.
 
+### Protocol versions
+
+MCP [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/changelog) is stateless: there is no `initialize` handshake and no session, each request carries the protocol version itself, and servers describe themselves through `server/discover`. Servers built on older SDKs still expect `initialize`, so both kinds will be around for a while.
+
+By default (`auto`), MCP Master Tester asks the server with `server/discover` first, and connects without a handshake if it supports 2026-07-28. Otherwise it connects with `initialize`, using the newest version both sides know. Either way, the version it settled on is shown in the connection panel and the server info, at the top of each command's output, and as `protocolVersion` in JSON output.
+
+To check that your server supports a version, pick it in the **Protocol** menu, or pass `--protocol 2026-07-28` (or `2025-11-25`, `2025-06-18`, …). If the server doesn't support it, the connection fails and the command exits with code `2`.
+
+On 2026-07-28 connections:
+- A server that asks for input returns `input_required`, and the elicitation form appears as before. Your answer is sent with the retried call.
+- The log level you choose is sent with each request, since `logging/setLevel` is gone.
+- List changes arrive on a `subscriptions/listen` stream, opened for you when the server says its lists can change.
+- **Ping** asks `server/discover`, because `ping` is gone too.
+- Lists are always fetched from the server, even when its `ttlMs` would allow a cached copy.
+
+On stdio, the `server/discover` question goes to a short-lived second copy of the server, because some older servers exit when the first message isn't `initialize`. A server that never answers is taken to be an older one after half the `--timeout`. To skip the question, name the version with `--protocol`.
+
 ## How it works
 
 ```
-Browser UI ──REST──▶ Express backend ──MCP──▶ your server (stdio | Streamable HTTP | SSE)
+Browser UI ──REST──▶ Node backend ──MCP──▶ your server (stdio | Streamable HTTP | SSE)
            ◀──SSE───  (one MCP Client per session; streams RPC frames, stderr, logs, elicitations)
 ```
 
-The project layout, the REST API and how to run the tests are in [CONTRIBUTING.md](CONTRIBUTING.md#set-up).
+The full walk-through, from the messages on the wire to the backend, lint, the smoke test, the lockfile diff, evals and the registry check, is on the website: [How MCP Master Tester works](https://simplymanas.github.io/mcp-master-tester/how-it-works.html). The project layout, the REST API and how to run the tests are in [CONTRIBUTING.md](CONTRIBUTING.md#set-up).
 
 ## Security
 
 - The backend listens on **`127.0.0.1` only**, because it can run any command you enter in the stdio form. Don't expose it on a network.
 - Requests with a `Host` header other than `127.0.0.1` or `localhost` are rejected, which blocks DNS-rebinding attacks from malicious websites.
 - Requests with an `Origin` other than the app itself are rejected, so another website open in your browser can't call the backend.
-- Everything a server sends (names, descriptions, schemas, results, logs) is treated as untrusted and escaped before display. A Content-Security-Policy backs that up: injected script and event handlers don't run, and the page can't load or send anything outside the app.
+- Everything a server sends (names, descriptions, schemas, results, logs) is treated as untrusted and escaped before display. Lint and smoke also flag text in it that is aimed at the model (see [Lint](#features)), and the command line drops control characters (terminal escape codes) from everything it prints except its own colours. A Content-Security-Policy backs that up: injected script and event handlers don't run, and the page can't load or send anything outside the app.
 - Secrets stay in memory in the browser tab and backend process. Profiles save names only, never values.
 - Closing or reloading the tab ends the session, so stdio server processes don't keep running in the background.
 - Tools are only run when you click Run. Tools marked destructive ask for confirmation first.
@@ -418,7 +691,7 @@ The project layout, the REST API and how to run the tests are in [CONTRIBUTING.m
 ## Limitations
 
 - No browser login (OAuth) flow for remote servers. Use a Bearer token or custom headers instead.
-- Sampling (`sampling/createMessage`) and roots are not advertised to servers.
+- Sampling (`sampling/createMessage`) and roots are not advertised to servers. Both are deprecated as of protocol version 2026-07-28.
 - URL-mode elicitation is not advertised to servers, so they can only ask for input with a form.
 
 ## Contributing
@@ -438,13 +711,11 @@ This project is better with more people testing more MCP servers. All contributi
 | Item | Difficulty |
 |---|---|
 | OAuth 2.1 sign-in for remote servers | Hard |
-| Sampling (`sampling/createMessage`) with a manual or LLM-backed responder | Medium |
-| Roots support | Easy |
+| Roots support, for servers that still use them (deprecated in 2026-07-28) | Easy |
 | URL-mode elicitation: advertise it and show the link (http and https only) | Easy |
 | Smoke test: resources and prompts too, and several argument sets per tool | Medium |
 | Export and import a session (calls and results) as JSON | Easy |
-| Resource subscriptions (`resources/subscribe`) with live updates | Medium |
-| Docker image | Easy |
+| Resource subscriptions with live updates: `subscriptions/listen` on 2026-07-28, `resources/subscribe` before it | Medium |
 
 ### How to contribute
 

@@ -1,7 +1,7 @@
 // MCP Master Tester — GitHub Action entry point (action.yml at the repo root runs this).
 // Author: @simplymanas
 //
-// Turns the action's inputs into `cli.js lint`, `smoke`, `diff` and `eval` runs with --format github, passes
+// Turns the action's inputs into `cli.js lint`, `smoke`, `diff`, `eval`, `registry` and `spec` runs with --format github, passes
 // their output through (so the annotations appear on the run), and writes a job summary and the
 // step outputs. Not part of the npm package. The pure functions are exported for test/action.test.js.
 
@@ -14,7 +14,7 @@ const LINT_FAIL = ['error', 'warn', 'info', 'never'];
 const SMOKE_FAIL = ['fail', 'warn', 'skip', 'never'];
 const DIFF_FAIL = ['breaking', 'warn', 'info', 'never'];
 const EVAL_FAIL = ['fail', 'never'];
-const CHECKS = ['lint', 'smoke', 'diff', 'eval'];
+const CHECKS = ['lint', 'smoke', 'diff', 'eval', 'registry', 'spec'];
 const MAX_ROWS = 50;
 
 export class InputError extends Error {}
@@ -38,21 +38,25 @@ export function planRuns(env, { exists = existsSync } = {}) {
   };
 
   const checks = items('CHECKS').map((c) => c.toLowerCase());
-  for (const c of checks) if (!CHECKS.includes(c)) throw new InputError(`checks can only list lint, smoke, diff and eval (got "${c}")`);
+  for (const c of checks) if (!CHECKS.includes(c)) throw new InputError(`checks can only list lint, smoke, diff, eval, registry and spec (got "${c}")`);
   const lockfile = get('LOCKFILE') || 'mcp-tools.lock.json';
   const cases = get('EVAL_CASES') || 'mcp-evals.json';
   const apiKey = get('ANTHROPIC_API_KEY');
+  const openaiKey = get('OPENAI_API_KEY');
   // Left empty: lint and smoke, diff once a lockfile has been committed, and eval once there is a
-  // cases file and a key (eval calls the Anthropic API, which costs money, so it needs both).
-  const wanted = checks.length ? checks : ['lint', 'smoke', ...(exists(lockfile) ? ['diff'] : []), ...(apiKey && exists(cases) ? ['eval'] : [])];
-  if (wanted.includes('eval') && !apiKey) throw new InputError('eval needs anthropic-api-key, for example: anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}');
+  // cases file and a key (eval calls a model API, which costs money, so it needs both).
+  const wanted = checks.length ? checks : ['lint', 'smoke', ...(exists(lockfile) ? ['diff'] : []), ...((apiKey || openaiKey) && exists(cases) ? ['eval'] : [])];
+  if (wanted.includes('eval') && !apiKey && !openaiKey) throw new InputError('eval needs anthropic-api-key (or openai-api-key for openai: models), for example: anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}');
 
   const command = get('COMMAND');
   const url = get('URL');
+  // registry reads server.json and needs no running server; every other check does.
+  const needsServer = wanted.some((c) => c !== 'registry');
   if (command && url) throw new InputError('Give either command or url, not both.');
-  if (!command && !url) throw new InputError('No server given: set command (a stdio server, e.g. "node dist/index.js") or url.');
+  if (needsServer && !command && !url) throw new InputError('No server given: set command (a stdio server, e.g. "node dist/index.js") or url.');
 
   const common = ['--format', 'github', '--timeout', get('TIMEOUT') || '30000'];
+  if (get('PROTOCOL') && get('PROTOCOL') !== 'auto') common.push('--protocol', get('PROTOCOL'));
   let server;
   if (url) {
     server = ['--url', url];
@@ -77,6 +81,7 @@ export function planRuns(env, { exists = existsSync } = {}) {
     }
     const tokenizer = oneOf('TOKENIZER', ['estimate', 'o200k'], 'estimate');
     if (tokenizer !== 'estimate') budget.push('--tokenizer', tokenizer);
+    for (const name of items('TIME_SENSITIVE_TOOLS')) budget.push('--time-sensitive', name);
     runs.push({ check: 'lint', argv: ['lint', ...common, '--fail-on', oneOf('LINT_FAIL_ON', LINT_FAIL, 'error'), ...budget, ...tail([])] });
   }
   if (wanted.includes('smoke')) {
@@ -90,16 +95,23 @@ export function planRuns(env, { exists = existsSync } = {}) {
   if (wanted.includes('diff')) runs.push({ check: 'diff', argv: ['diff', ...common, '--lock', lockfile, '--fail-on', oneOf('DIFF_FAIL_ON', DIFF_FAIL, 'breaking'), ...tail([])] });
   if (wanted.includes('eval')) {
     const opts = ['--cases', cases, '--fail-on', oneOf('EVAL_FAIL_ON', EVAL_FAIL, 'fail'), '--pass-rate', get('EVAL_PASS_RATE') || '100'];
-    if (get('EVAL_MODEL')) opts.push('--model', get('EVAL_MODEL'));
+    for (const m of items('EVAL_MODEL')) opts.push('--model', m);
     if (get('EVAL_EFFORT')) opts.push('--effort', get('EVAL_EFFORT'));
-    // The key goes to the eval run only, as the variable the Anthropic SDK reads.
-    runs.push({ check: 'eval', argv: ['eval', ...common, ...tail(opts)], env: { ANTHROPIC_API_KEY: apiKey } });
+    for (const f of items('EVAL_WITH')) opts.push('--with', f);
+    // The keys go to the eval run only, as the variables the SDKs read.
+    runs.push({ check: 'eval', argv: ['eval', ...common, ...tail(opts)], env: { ANTHROPIC_API_KEY: apiKey, ...(openaiKey ? { OPENAI_API_KEY: openaiKey } : {}) } });
+  }
+  if (wanted.includes('spec')) runs.push({ check: 'spec', argv: ['spec', ...common, '--fail-on', oneOf('SPEC_FAIL_ON', LINT_FAIL, 'error'), ...tail([])] });
+  if (wanted.includes('registry')) {
+    const opts = ['--fail-on', oneOf('REGISTRY_FAIL_ON', LINT_FAIL, 'error'), ...(bool('REGISTRY_START') ? ['--start'] : [])];
+    // No --timeout: the registry command's own default allows for downloading each package first.
+    runs.push({ check: 'registry', argv: ['registry', get('SERVER_JSON') || 'server.json', '--format', 'github', ...opts] });
   }
   return runs;
 }
 
 const unescape = (s) => s.replace(/%0D/g, '\r').replace(/%0A/g, '\n').replace(/%3A/g, ':').replace(/%2C/g, ',').replace(/%25/g, '%');
-const cell = (s) => s.replace(/\r?\n/g, ' ').replace(/\|/g, '\\|');
+const cell = (s) => s.replace(/\r?\n/g, ' ').replace(/\\/g, '\\\\').replace(/\|/g, '\\|');
 // The CLI's hints name its flags; in the summary, name the action inputs that set them.
 const INPUT_FOR_FLAG = [[/--fail-on skip\b/g, '`smoke-fail-on: skip`'], [/--all\b/g, '`all: true`'], [/--tool\b/g, '`tools`'], [/--skip\b/g, '`skip`'], [/--args\b/g, '`args`']];
 const asInputs = (msg) => INPUT_FOR_FLAG.reduce((s, [re, input]) => s.replace(re, input), msg);
@@ -165,7 +177,7 @@ async function main() {
     console.log(`::error title=MCP Master Tester::${err.message}`);
     return 2;
   }
-  const results = { lint: 'skipped', smoke: 'skipped', diff: 'skipped', eval: 'skipped' };
+  const results = { lint: 'skipped', smoke: 'skipped', diff: 'skipped', eval: 'skipped', registry: 'skipped', spec: 'skipped' };
   let worst = 0;
   for (const { check, argv, env } of runs) {
     console.log(`::group::MCP ${check}`);

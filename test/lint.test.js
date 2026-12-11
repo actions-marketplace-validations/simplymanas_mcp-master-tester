@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  lintTools, resultChars, unhelpfulError, wrapsTextOnly, fixedValues, betterType, nameStyle, isListish, confusablePairs, writeVerb, readOnlyDoubt, descriptionIndent, outputSchemaProblems, lintMarkdown, toolListSize, sizeLines,
+  lintTools, resultChars, unhelpfulError, wrapsTextOnly, fixedValues, betterType, nameStyle, isListish, confusablePairs, writeVerb, readOnlyDoubt, descriptionIndent, outputSchemaProblems, lintMarkdown, toolListSize, sizeLines, freshnessFindings, repeatedParamDescriptions,
   BIG_RESULT_CHARS,
 } from '../public/lint.js';
 
@@ -97,6 +97,11 @@ test('lintMarkdown: a table for an issue or PR, safe from what the server sends'
   assert.match(lintMarkdown([], {}), /^### Lint report: MCP server\n\n0 errors, 0 warnings, 0 info\n\nNo findings\./);
 });
 
+test('lintMarkdown: a backslash from the server can\'t turn an escaped pipe back into a column break', () => {
+  const md = lintMarkdown([{ sev: 'warn', target: 'a\\|b', msg: 'ends with \\' }], { tools: 1 });
+  assert.ok(md.includes('| warn | `a\\\\\\|b` | ends with \\\\ |'), md);
+});
+
 test('outputSchemaProblems: one line per problem, named by the field it is about', () => {
   assert.deepEqual(
     outputSchemaProblems("Structured content does not match the tool's output schema: data/celsius must be number, data must have required property 'city'"),
@@ -153,6 +158,10 @@ test('"when not to use" guidance: info alone, warn when a look-alike exists', ()
 });
 
 test('string params that list fixed values should be enums', () => {
+  // A description written to make the list pattern backtrack must not hang lint (CodeQL js/redos).
+  const started = performance.now();
+  assert.equal(fixedValues({ type: 'string', description: 'one of "a"' + ' ,'.repeat(5000) + '!' }), null);
+  assert.ok(performance.now() - started < 500, 'fixedValues took too long on a crafted description');
   assert.deepEqual(fixedValues({ type: 'string', description: 'Sort order: asc|desc' }), ['asc', 'desc']);
   assert.deepEqual(fixedValues({ type: 'string', description: 'One of "open", "closed" or "all".' }), ['open', 'closed', 'all']);
   assert.equal(fixedValues({ type: 'string', description: 'Search text, e.g. "cats" or "dogs"' }), null);
@@ -365,4 +374,65 @@ test('lintMarkdown adds the size lines when given', () => {
   const md = lintMarkdown([], { tools: 1, size: toolListSize([clean()]) });
   assert.match(md, /\n- Tool list: ~\d+ tokens \(descriptions/);
   assert.match(md, /\n- Parameters: 0 of 1 have no description/);
+});
+
+test('repeated parameter descriptions: long ones on 3+ tools, nested too; short or rare ones are left alone', () => {
+  const long = 'Cursor from the previous page of results. Leave it out for the first page; pass the value from next_cursor to get the next one. Cursors expire after ten minutes, so start again if one is rejected.';
+  const t = (name, props) => ({ name, description: 'Lists things for the user, with paging.', inputSchema: { type: 'object', properties: props, required: [] }, annotations: { readOnlyHint: true } });
+  const tools = [
+    t('list_a', { cursor: { type: 'string', description: long } }),
+    t('list_b', { cursor: { type: 'string', description: `  ${long.replace('. ', '.\n   ')}` } }), // whitespace doesn't count
+    t('list_c', { page: { type: 'object', properties: { after: { type: 'string', description: long } } } }), // nested
+    t('list_d', { opts: { type: 'array', items: { anyOf: [{ type: 'object', properties: { cursor: { type: 'string', description: long } } }] } } }),
+    t('list_e', { id: { type: 'string', description: 'The user ID' } }),
+  ];
+  const [r, ...rest] = repeatedParamDescriptions(tools);
+  assert.equal(rest.length, 0);
+  assert.equal(r.tools, 4);
+  assert.deepEqual(r.params.map((p) => p.param), ['cursor', 'cursor', 'page.after', 'opts.cursor']);
+  assert.equal(r.extraChars, long.length * 3);
+  const f = lintTools(tools).filter((x) => /same ~/.test(x.msg));
+  assert.equal(f.length, 1);
+  assert.equal(f[0].sev, 'info');
+  assert.equal(f[0].target, 'list_a');
+  assert.match(f[0].msg, /parameters "cursor", "page\.after", "opts\.cursor" have the same ~\d+-token description in 4 tools, ~\d+ tokens of repeats/);
+
+  // On two tools, or short, it isn't reported.
+  assert.equal(repeatedParamDescriptions(tools.slice(0, 2)).length, 0);
+  const short = ['a', 'b', 'c', 'd'].map((n) => t(`get_${n}`, { id: { type: 'string', description: 'The ID of the user to read. It looks like u_123 and comes from list_users.' } }));
+  assert.equal(repeatedParamDescriptions(short).length, 0, 'under 80 characters');
+
+  // Enough copies make it a warning.
+  const many = Array.from({ length: 12 }, (_, i) => t(`tool_${i}`, { cursor: { type: 'string', description: long.repeat(2) } }));
+  assert.equal(lintTools(many).find((x) => /same ~/.test(x.msg)).sev, 'warn');
+});
+
+test('freshness: a time-sensitive tool must promise a required, non-null source timestamp', () => {
+  const out = (properties, required = Object.keys(properties)) => ({ type: 'object', properties, required });
+  const tool = (name, outputSchema) => clean({ name, outputSchema });
+  const ts = { type: 'string', format: 'date-time' };
+  const tools = [
+    tool('get_price', out({ price: { type: 'number' }, source_updated_at: ts, fetched_at: ts })),
+    tool('get_rate', out({ rate: { type: 'number' }, as_of: { type: ['string', 'null'] } })),
+    tool('get_fare', out({ fare: { type: 'number' }, updated_at: ts }, ['fare'])),
+    tool('get_stock', out({ in_stock: { type: 'boolean' } })),
+    clean({ name: 'get_status' }),
+    tool('list_quotes', out({ quotes: { type: 'array', items: out({ bid: { type: 'number' }, last_modified: { anyOf: [ts, { type: 'null' }] } }) } })),
+    tool('get_orders', out({ orders: { type: 'array', items: out({ status: { type: 'string' } }) } })),
+  ];
+  const f = freshnessFindings(tools, ['get_price', 'get_rate', 'get_fare', 'get_stock', 'get_status', 'list_quotes', 'missing_tool']);
+  const of = (name, sev) => f.filter((x) => x.target === name && (!sev || x.sev === sev)).map((x) => x.msg);
+  assert.deepEqual(of('get_price'), [], 'required, non-null, with a fetched-at time');
+  assert.match(of('get_rate', 'error').join(), /"as_of" can be null/);
+  assert.match(of('get_fare', 'error').join(), /"updated_at" is optional/);
+  assert.match(of('get_stock', 'error').join(), /has no source timestamp/);
+  assert.match(of('get_status', 'error').join(), /has no outputSchema/);
+  assert.match(of('list_quotes', 'error').join(), /"quotes\[\]\.last_modified" can be null/, 'nested in an array, and anyOf with null');
+  assert.match(of('missing_tool', 'error').join(), /no tool by that name/);
+  assert.match(of('get_rate', 'warn').join(), /no fetched-at time/);
+  assert.match(of('get_orders', 'info').join(), /returns "orders\[\]\.status", which usually goes stale, but isn't listed/);
+  assert.deepEqual(of('get_price', 'info'), []);
+  // Through lintTools: only when the user lists tools, so nothing changes for anyone else.
+  assert.ok(!lintTools(tools).some((x) => /time-sensitive|source timestamp/.test(x.msg)));
+  assert.equal(sevOf(lintTools(tools, {}, { timeSensitive: ['get_stock'] }), 'get_stock', /has no source timestamp/), 'error');
 });

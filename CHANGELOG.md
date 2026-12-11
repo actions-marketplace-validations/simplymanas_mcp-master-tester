@@ -2,6 +2,92 @@
 
 All notable changes to MCP Master Tester. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [1.15.0] - 2026-12-06
+
+### Added
+
+- **`lint --format prompt`: the findings as a prompt for a coding agent.** It groups the findings by tool, errors first, shows each tool's definition as the server sent it so the agent can find the code that builds it, asks it not to rename tools, and ends with the lint command that checks again, with the same options. Header values and environment variables are left out of that command, because they often hold tokens. Info findings are included with `--show-info`. The definitions are marked as data to fix, not instructions to follow, and every invisible or control character in them is written as a `\u` escape, so a hidden message can't reach the agent unseen. The web UI's Lint tab has the same prompt on a **Copy as fix prompt** button, with all findings, including those from calls made in the page. See "Hand the findings to a coding agent" in the README.
+- **Text aimed at the model.** Lint now reads every string in a tool definition (name, title, description, annotation title, and the descriptions, titles, enum values, defaults, examples and property names of the input and output schemas) for what a person reviewing it wouldn't see, or wouldn't expect a tool to say. Invisible Unicode tag characters that spell out a message are an error, and the finding quotes what they say. Bidirectional controls, zero-width characters, runs of variation selectors, control characters such as terminal escape codes, "ignore previous instructions", "don't tell the user", `<IMPORTANT>`-style tags, rules for other tools, HTML comments and mentions of SSH keys or cloud credentials files are warnings, and a long encoded string is info. Tool results get the same checks except control characters and the last four: `smoke` warns about a result that carries such text, and in the web UI the result gets a badge and the lint report a warning. Quoted text leaves invisible characters out. The checks are plain text patterns, kept narrow so false alarms stay rare: none of the 335 tools in the survey's 28 servers trips one. The ordinary uses of these characters (flag and family emoji, joiners in Persian and Hindi, a leading byte order mark) don't count.
+
+- **`record` and `stats`: how a real session used the tools.** `record` sits between a client such as Claude Code, Cursor or Claude Desktop and a stdio server: put `npx -y mcp-master-tester record --` in front of the server's command in the client's config. Every message passes through unchanged, and each is saved to a new file in `~/.mcp-master-tester/recordings/` (or `--out`), readable by you only, with secret-looking argument values masked. With `--out`, sessions are added to one file and `stats` counts them. A recording is read as untrusted input, by `stats` and the web UI alike. `stats <file>` then shows calls, failures, median and 95th-percentile time and result tokens per tool, what the definitions cost on every request, the tools never called, and lines a server printed to stdout that weren't JSON-RPC; `--format json` for scripts. Nothing is sent anywhere. See "Record a real session" in the README.
+- **Session stats in the web UI.** A new **Stats** tab shows how the session used the tools, from the traffic the protocol log already sees: calls, failures and request-to-response time per tool (median and 95th percentile), the tokens each tool's results add to the context (on average and at most) next to what the tool definitions cost on every request, the tools never called and what their definitions cost, and every request by method. On 2026-07-28 connections, a round where the server asks for input first is counted apart from the finished call. The tab's count is the number of tool calls, red when one failed. Nothing is stored or sent anywhere; **Reset** starts counting again. **Open a recording** shows a file from `record` the same way, read in the browser only.
+
+### Changed
+
+- **One runtime dependency instead of two.** The web UI's server now uses Node's own `http` module instead of Express, so installing MCP Master Tester adds 14 packages instead of 79 and takes 18 MB instead of 22 MB (1.14.0, measured the same way). Supply-chain scanners such as Socket flagged most of their alerts on Express's dependency tree (small, finished packages with no recent release, a dynamic `new Function` in `depd`, a minified copy in `ipaddr.js`); those packages are gone. The page and the API behave as before: the same Host and Origin checks and Content-Security-Policy, and only the files in `public/` are served, looked up by name in a fixed list, so a crafted path can't reach any other file. A request body that isn't valid JSON, isn't a JSON object, or is over 10 MB now gets a JSON error (400 or 413) instead of an HTML page.
+- **The command line drops control characters from what it prints**, except its own colours. Tool names, server messages and a server's stderr were printed as sent, so a server could clear the screen, rewrite a line or set the window title in your terminal or CI log. JSON output was never affected.
+- `spec` on a server that only speaks 2025 versions now says it gave no sign of supporting 2026-07-28 when asked with `server/discover`, instead of "answered server/discover with no answer" (over stdio the question goes to a separate copy of the server, so there is no answer to quote).
+- `--protocol` with a version the server doesn't support now says so first ("the server doesn't support protocol version 2026-07-28, which --protocol asks for"), followed by the SDK's message.
+
+## [1.14.0] - 2026-12-05
+
+### Added
+
+- **MCP protocol version 2026-07-28.** The stateless revision drops the `initialize` handshake and the session, and servers describe themselves through `server/discover`. Every command and the web UI now ask the server with `server/discover` first, connect without a handshake when it supports 2026-07-28, and fall back to `initialize` for older servers. The version they settled on is shown in the connection panel, at the top of each command's output, and as `server.protocolVersion` in JSON output. On 2026-07-28 connections, a server that asks for input with `input_required` gets the elicitation form as before, the log level travels with each request, list changes arrive on a `subscriptions/listen` stream, and Ping asks `server/discover` instead. See "Protocol versions" in the README.
+- **`spec`: check a server against the rules of protocol version 2026-07-28.** `mcp-master-tester spec -- <server>` (or `--url`) checks what a 2026-07-28 server must do: answer `server/discover` with its versions and capabilities, put `resultType` on every result and `ttlMs` and `cacheScope` on the cacheable ones, give the same `tools/list` twice, reject an unsupported version with `-32022` and the supported list, an unknown method with `-32601`, and over HTTP a header that contradicts the body with 400 and `-32020`, with the right HTTP status each time. It also flags log messages nobody asked for, the old `-32002` for a missing resource, an `Mcp-Session-Id` header, and deprecated features. It calls no tools: the requests that are wrong on purpose can't change anything, and on stdio they go to a second copy of the server, so a version probe is the first thing it hears. A server that speaks only 2025 versions gets one error saying so. The official v2 SDK passes it. The GitHub Action runs it when `checks` lists `spec`, with a `spec-fail-on` input and a `spec` output. See "Check the 2026-07-28 rules" in the README.
+- **`--protocol <version>`** (and the Action input `protocol`, and a Protocol menu in the connection panel): `auto` by default, or one version the server must support, such as `2026-07-28` or `2025-11-25`. If it doesn't, the command exits with code 2, so CI can check that a server keeps supporting a version.
+- **The container image is published to GitHub Container Registry on every release.** `docker run --rm ghcr.io/simplymanas/mcp-master-tester lint --url https://example.com/mcp` now runs without building anything. A new workflow, `image.yml`, starts when a release is published (or by hand), builds the image for `linux/amd64` and `linux/arm64`, lints a fixture server inside it and pushes nothing if that fails. The tags come from the release number: `1.13.2`, `1.13` and `latest`. It signs in with the workflow's own `GITHUB_TOKEN`, only that job can write packages, and every action it uses is pinned to a full commit. The image carries the OCI labels that link the package to this repository and show the MIT licence. The README's "Run in Docker" section now starts with the published image, and building it yourself is the second option. The npm package is unchanged. Contributed by Mohamed Salah (#80).
+
+### Changed
+
+- The MCP client is now the v2 TypeScript SDK (`@modelcontextprotocol/client` 2.4), which replaces `@modelcontextprotocol/sdk` 1.x as the runtime dependency. Installing the package takes about 5 MB less (21.8 MB instead of 27.0 MB of dependencies).
+- On stdio, `auto` asks `server/discover` through a short-lived second copy of the server, because some older servers exit when the first message isn't `initialize`. A server that never answers counts as an older one after half the `--timeout`. Pass `--protocol` with a version to skip the question.
+- Lists (tools, resources, prompts) are always fetched from the server, never from a cached copy, even when a 2026-07-28 server's `ttlMs` would allow one: a tester shows what the server sends now.
+- The roadmap drops sampling, deprecated in 2026-07-28. Roots are marked deprecated, and resource subscriptions now cover `subscriptions/listen`.
+
+## [1.13.2] - 2026-12-05
+
+### Added
+
+- **A Dockerfile for the command-line checks**, for CI systems other than GitHub Actions and machines without Node. Build it from the repository with `docker build -t mcp-master-tester .`; the README's "Run in Docker" section shows linting a remote server and a local one. The web UI stays on `127.0.0.1` and isn't served from the image. CI builds the image and lints a fixture server inside it. The image isn't published to a registry yet. Contributed by Mohamed Salah (#72), the project's first outside contribution.
+
+### Security
+
+- **Lint could hang on a crafted tool description.** The pattern that spots a list of fixed values in a description ("one of "a", "b"") backtracked exponentially on a description like `one of "a" , , , , …`: 22 repetitions took 74 ms, 40 would take hours. A server could stall `lint`, the GitHub Action or the monthly scorecard this way. The pattern now runs in linear time and finds exactly what it found before (checked against 200,000 generated descriptions). Found by CodeQL, now turned on for the repository.
+- The Markdown lint report and the Action's job summary escape backslashes in what a server sends, so a name containing `\|` can no longer break the table. The JSON highlighter in the page uses a pattern without overlapping alternatives (it couldn't be made to backtrack on valid JSON, but now can't at all).
+- CI declares a read-only token for every job explicitly, instead of relying on the repository default.
+
+## [1.13.1] - 2026-12-03
+
+### Security
+
+- The GitHub Action installs its dependencies from this repository's lockfile, which still pinned cross-spawn 7.0.6 (pulled in by the MCP SDK). That version has a critical advisory, [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) (CVE-2026-137199): command injection on Windows when spawning batch files. The lockfile now has 7.1.2. The npm package is unchanged: installs from npm already resolve the fixed version, so only the Action, and only on Windows runners, was exposed. Move to `@v1` (or `@v1.13.1`) to get it.
+
+## [1.13.0] - 2026-12-03
+
+### Added
+
+- **`registry`: check a server.json for the official MCP Registry.** Clients build the command that starts a server from its registry entry, so an entry that passes the registry's validation can still give one that doesn't work. `mcp-master-tester registry [server.json]` checks the fields the registry requires and the mistakes that break installs, and prints the command each package gives clients. The mistakes: server arguments put in `runtimeArguments`, where npx or uvx reads them as the package to run; a positional argument with only a `valueHint`, which clients leave off; a wrong or missing `runtimeHint`; secrets with defaults; unfilled `{placeholders}`; and http remotes. `--name <server>` checks an entry already published. `--start` starts each npm and PyPI package and remote the way the entry says, and lists its tools. It never starts a command that would run a different package. The GitHub Action runs it when `checks` lists `registry`, with new inputs `server-json`, `registry-fail-on` and `registry-start`, and a `registry` output. Found by the monthly scorecard, where entries for Firebase and Scrapling don't start the way the registry describes them.
+- Docs: "Shrinking an MCP tool list", a website page on making a tool list smaller: measuring it, a budget in CI, trimming descriptions, indentation, repeated parameter descriptions and output schemas, server options, loading tools on demand, a "list more / run one" pair, per-agent allowlists, what prompt caching does and doesn't fix, and checking tool choice afterwards with eval. From readers' replies to the survey.
+- **Lint: time-sensitive tools must say how old their results are.** `lint --time-sensitive <tool>` (repeatable or comma-separated) fails unless the tool's output schema declares a source timestamp (`source_updated_at`, `updated_at`, `last_modified`, `as_of` and similar, at any depth) that is required and can't be null. MCP results carry no HTTP headers, so this is the only place a result's age can be promised. It warns when there's no fetched-at time, and gives an info finding for an unlisted tool that returns prices, statuses or stock levels. Nothing changes unless tools are listed. The GitHub Action has a matching `time-sensitive-tools` input. From a discussion among people testing agents against bad data, two of whom built this check by hand.
+- **eval: compare models, including OpenAI's.** `--model` can be given more than once (or comma-separated); each case runs on each model, and the report gives each pass rate and lists the cases where the models differ. A model written as `openai:<model>` is called through OpenAI's Chat Completions API, so `OPENAI_BASE_URL` can point at any compatible API. Both are graded by the same rules. Suggested by Praneeth P K, to see whether a pair like get_user and getUsers trips one model but not another.
+- **eval --with: other servers' tools as distractors.** `--with other.lock.json` adds another server's tool list (a lockfile from `snapshot`) and runs every case with and without it, so the report shows whether a larger tool list changes the model's choice. A pick of the other server's look-alike is reported under its own name and fails. Also suggested by Praneeth P K.
+- The GitHub Action takes a comma-separated `eval-model`, and new `openai-api-key` and `eval-with` inputs.
+- Checked against the real APIs before release: Claude (claude-opus-5-5) through Anthropic's API, and the `openai:` path through Ollama's OpenAI-compatible API (qwen2:7b). OpenAI's own service was not part of that check.
+
+### Changed
+
+- `openai` is a third optional peer dependency, loaded only for `openai:` models; without it, eval says how to add it. The package keeps two runtime dependencies, and installs the same 96 packages (27 MB).
+- The scorecard builds commands with the same code, now in `public/registry.js`. It also fills `{placeholders}` from an argument's `variables`, so servers whose entries use them can be measured.
+- The package size budget is 92 kB and the installed-size budget 300 kB, for the December release's new commands and checks.
+
+## [1.12.0] - 2026-11-26
+
+### Added
+
+- **Lint: the same long parameter description in many tools.** A description of about 20 tokens or more, pasted word for word into three or more tools, is sent once per tool on every request. Lint now names the parameters and how many tokens the copies add up to, and suggests saying it in full once. It looks at nested parameters too, and ignores whitespace differences. It's info, and a warning once the copies reach about 500 tokens. Short repeats such as "The user ID" are left alone. Of the 28 servers in the survey, only Playwright's tool list has any. Suggested by McFly_1984 on r/mcp.
+- Docs: "Review new tools before they reach your agents", a recipe for running `diff --fail-on info` on a schedule against a server you depend on, so a tool added by a server update is noticed before an agent gets it. From a thread with a reader on r/mcp who keeps a tool allowlist per agent.
+
+### Changed
+
+- The npm description and keywords cover everything the tool does now (token budget, lockfile diff, tool-selection evals), not just lint and the smoke test. The website home page mentions the token budget and what the GitHub Action runs.
+
+### Fixed
+
+- `snapshot --out` creates the folders in the path when they don't exist yet, so `--out locks/server.lock.json` works in a fresh repo. When the file can't be written, the error now says so instead of "could not list the server's tools".
+
 ## [1.11.0] - 2026-11-26
 
 ### Added
@@ -242,6 +328,13 @@ These fixes are from [#6](https://github.com/simplymanas/mcp-master-tester/pull/
 
 First release: a local web UI to connect to, inspect and test any MCP server over stdio, Streamable HTTP or SSE, with schema-driven tool forms, auth and key prompts, elicitation, lint, and a live JSON-RPC log.
 
+[Unreleased]: https://github.com/simplymanas/mcp-master-tester/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.14.0...v1.15.0
+[1.14.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.13.2...v1.14.0
+[1.13.2]: https://github.com/simplymanas/mcp-master-tester/compare/v1.13.1...v1.13.2
+[1.13.1]: https://github.com/simplymanas/mcp-master-tester/compare/v1.13.0...v1.13.1
+[1.13.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.12.0...v1.13.0
+[1.12.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.11.0...v1.12.0
 [1.11.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/simplymanas/mcp-master-tester/compare/v1.8.0...v1.9.0

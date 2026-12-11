@@ -1,10 +1,14 @@
 // MCP Master Tester — UI
 // Author: @simplymanas
 
+import { fixPrompt, recheckCommand } from './prompt.js';
 import { lintTools, resultChars, unhelpfulError, wrapsTextOnly, readOnlyDoubt, outputSchemaProblems, lintMarkdown, toolListSize, sizeLines, BIG_RESULT_CHARS, approxTokens } from './lint.js';
+import { scanResult } from './hidden.js';
 import { esc, SECRET_RE, formFields } from './forms.js';
 import { planSmoke, runSmoke, countSmoke } from './smoke.js';
 import { profilesFromConfig } from './config-import.js';
+import { PROTOCOL_VERSIONS } from './protocol.js';
+import { newStats, recordEvent, summarize, readRecording, CONTEXT_WINDOW } from './stats.js';
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -28,7 +32,11 @@ const state = {
   history: {},            // itemKey -> [{args, ok, ms, ts}]
   bigResults: {},         // tool name -> largest oversized result seen this session (chars), for lint
   badErrors: {},          // tool name -> text of an isError result with no useful message, for lint
+  hiddenInResults: {},    // tool name -> what a result said to the model that a person wouldn't see (hidden.js), for lint
   pending: new Map(),     // rpc correlation for latency
+  stats: newStats(),      // what this session's traffic says about tool use (Stats tab)
+  recording: null,        // a recording opened in the Stats tab: { name, rec }, read in the browser only
+  recordingError: null,   // why the last file opened there couldn't be shown
   logFilters: { rpc: true, stderr: true, log: true },
 };
 
@@ -91,14 +99,17 @@ function splitArgs(str) {
 const kvToObject = (rows) => Object.fromEntries(rows.filter((r) => r.key.trim()).map((r) => [r.key.trim(), r.value]));
 
 function buildConfig() {
+  const protocol = $('#protocol').value;
   if (state.transport === 'stdio') {
-    return { transport: 'stdio', command: $('#command').value.trim(), args: splitArgs($('#args').value), cwd: $('#cwd').value.trim(), env: kvToObject(state.env) };
+    return { transport: 'stdio', command: $('#command').value.trim(), args: splitArgs($('#args').value), cwd: $('#cwd').value.trim(), env: kvToObject(state.env), protocol };
   }
   const headers = kvToObject(state.headers);
   const bearer = $('#bearer').value.trim();
   if (bearer) headers.Authorization = `Bearer ${bearer}`;
-  return { transport: state.transport, url: $('#url').value.trim(), headers };
+  return { transport: state.transport, url: $('#url').value.trim(), headers, protocol };
 }
+
+$('#protocol').innerHTML = ['auto', ...PROTOCOL_VERSIONS].map((v) => `<option value="${v}">${v === 'auto' ? 'auto (newest the server knows)' : v}</option>`).join('');
 
 // Ask the user for every secret that is declared but empty.
 async function ensureSecrets() {
@@ -202,7 +213,7 @@ async function disconnect() {
   state.events?.close();
   state.events = null;
   if (s) await api(`/sessions/${s.id}`, undefined, 'DELETE').catch(() => {});
-  Object.assign(state, { tools: [], resources: [], templates: [], prompts: [], lint: [], smoke: newSmoke(state.smoke), selected: null, results: {}, history: {}, bigResults: {}, badErrors: {} });
+  Object.assign(state, { tools: [], resources: [], templates: [], prompts: [], lint: [], smoke: newSmoke(state.smoke), selected: null, results: {}, history: {}, bigResults: {}, badErrors: {}, hiddenInResults: {} });
   setStatus('disconnected');
   render();
 }
@@ -254,6 +265,7 @@ function renderConnCard(s) {
 }
 
 async function onConnected() {
+  state.stats = newStats();
   setStatus('connected');
   state.events = new EventSource(`/api/sessions/${state.session.id}/events`);
   state.events.onmessage = (e) => onEvent(JSON.parse(e.data));
@@ -302,6 +314,7 @@ function onEvent(e) {
     }
     return;
   }
+  if (e.type === 'rpc') { recordEvent(state.stats, e); statsChanged(); }
   addLogRow(e);
 }
 
@@ -465,7 +478,7 @@ function multilineStr(str, json, offset) {
 
 function highlight(value) {
   const json = esc(JSON.stringify(value, null, 2));
-  return json.replace(/(&quot;(?:\\.|[^&]|&(?!quot;))*?&quot;)(\s*:)?|\b(true|false)\b|\bnull\b|-?\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b/gi, (m, str, colon, bool, offset) => {
+  return json.replace(/(&quot;(?:\\.|[^&\\]|&(?!quot;))*?&quot;)(\s*:)?|\b(true|false)\b|\bnull\b|-?\b\d+(?:\.\d+)?(?:e[+-]?\d+)?\b/gi, (m, str, colon, bool, offset) => {
     if (str) return colon ? `<span class="j-key">${str}</span>${colon}` : `<span class="j-str">${multilineStr(str, json, offset)}</span>`;
     if (bool) return `<span class="j-bool">${m}</span>`;
     if (m === 'null') return `<span class="j-null">${m}</span>`;
@@ -500,7 +513,8 @@ function render() {
   renderLintCount();
   renderSmokeCount();
   document.querySelectorAll('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
-  $('.list-pane').hidden = state.tab === 'info';
+  $('.list-pane').hidden = state.tab === 'info' || state.tab === 'stats';
+  renderStatsCount();
 
   const items = itemsForTab();
   const sevDot = { error: 'err', warn: 'warn', info: '' };
@@ -519,6 +533,7 @@ function render() {
 function renderDetail(item) {
   const d = $('#detail');
   if (state.tab === 'info') return void (d.innerHTML = infoHtml());
+  if (state.tab === 'stats') return void (d.innerHTML = statsHtml());
   if (state.tab === 'lint' && !item) return void (d.innerHTML = lintSummaryHtml());
   if (state.tab === 'smoke' && !item) return void (d.innerHTML = smokeHtml());
   if (!state.session) return void (d.innerHTML = '<div class="empty">Connect to an MCP server to begin.</div>');
@@ -642,6 +657,8 @@ function resultHtml(key) {
     if (!r.outputSchemaError && tool?.outputSchema && res.structuredContent === undefined && !res.isError) warnings.push('<span class="badge warn">outputSchema declared but no structuredContent</span>');
     const chars = resultChars(res);
     if (unhelpfulError(res) !== null) warnings.push('<span class="badge warn" title="A model can\'t recover from this: say what went wrong and how to fix the call.">error message not actionable</span>');
+    const [hidden] = scanResult(res);
+    if (hidden) warnings.push(`<span class="badge warn" title="The result ${esc(hidden.msg)}">text aimed at the model</span>`);
     if (chars > BIG_RESULT_CHARS) warnings.push(`<span class="badge warn" title="${chars.toLocaleString()} characters. Large results crowd out the client's context window.">~${approxTokens(chars)} tokens: very large</span>`);
     const main = res.isError ? ['err', 'tool error (isError)']
       : r.outputSchemaError ? ['err', res.structuredContent === undefined ? 'no structuredContent for its outputSchema' : 'breaks its outputSchema']
@@ -692,9 +709,87 @@ function infoHtml() {
     <div class="section"><div class="section-head"><h3>Connection (secrets masked)</h3></div><div class="section-body"><pre class="json">${highlight(shown)}</pre></div></div>`;
 }
 
+// ---------------------------------------------------------------- session stats
+
+// Many events can arrive at once (a smoke test, a busy server): redraw at most once per frame.
+let statsFrame = 0;
+function statsChanged() {
+  if (statsFrame) return;
+  statsFrame = requestAnimationFrame(() => {
+    statsFrame = 0;
+    renderStatsCount();
+    if (state.tab === 'stats') renderDetail();
+  });
+}
+
+function renderStatsCount() {
+  const s = summarize(state.stats);
+  const el = $('#cStats');
+  el.textContent = s.toolCalls;
+  el.className = `count${s.toolErrors ? ' has-err' : ''}`;
+  el.title = `${s.toolCalls} tool call${s.toolCalls === 1 ? '' : 's'}, ${s.toolErrors} failed`;
+}
+
+const num = (n) => n.toLocaleString('en-US');
+const share = (x) => (x >= 0.1 ? `${Math.round(x * 100)}%` : x > 0 && x < 0.001 ? 'under 0.1%' : `${(x * 100).toFixed(1)}%`);
+const duration = (ms) => (ms < 60000 ? `${Math.round(ms / 1000)} s` : ms < 3600000 ? `${Math.floor(ms / 60000)} min ${Math.round((ms % 60000) / 1000)} s` : `${Math.floor(ms / 3600000)} h ${Math.round((ms % 3600000) / 60000)} min`);
+
+function statsHtml() {
+  const error = state.recordingError ? `<div class="error-box">${esc(state.recordingError)}</div>` : '';
+  return error + statsBody();
+}
+
+function statsBody() {
+  const view = state.recording
+    ? { stats: state.recording.rec.stats, tools: state.recording.rec.tools, live: false }
+    : { stats: state.stats, tools: state.tools, live: true };
+  const s = summarize(view.stats, view.tools);
+  const open = '<button class="btn tiny" data-act="openrec" title="A file saved by mcp-master-tester record. It is read here in the browser and sent nowhere.">Open a recording…</button>';
+  if (view.live && !state.session && !s.requests) {
+    return `<div class="empty">Not connected.<p>Connect to a server to count this session, or ${open}</p>
+      <p class="hint">Make a recording of a real client's session with <code>npx -y mcp-master-tester record -- &lt;server command&gt;</code> in the client's config.</p></div>`;
+  }
+  const win = `${num(CONTEXT_WINDOW / 1000)}k`;
+  const unused = view.tools.filter((t) => s.neverCalled.includes(t.name));
+  const unusedTokens = unused.length ? toolListSize(unused).tokens : 0;
+  const tile = (value, label, sub = '') => `<div class="stat"><strong>${value}</strong><span>${label}</span>${sub ? `<span class="hint">${sub}</span>` : ''}</div>`;
+  const ms = (v) => (v === null ? '–' : num(v));
+  const r = state.recording?.rec;
+  const toolName = (name) => (view.live && state.tools.some((t) => t.name === name)
+    ? `<button class="link" data-act="opentool" data-name="${esc(name)}">${esc(name)}</button>` : `<code>${esc(name)}</code>`);
+  const head = view.live
+    ? `<h1 class="d-title">Session stats</h1>
+    <div class="badges">${open}</div>
+    <p class="hint">What this session's traffic says about how the tools were used, smoke-test calls included. Tokens are estimated as characters ÷ 4, as lint does. Nothing leaves this machine.</p>`
+    : `<h1 class="d-title">Recording: ${esc(state.recording.name)}</h1>
+    <div class="badges">${r.server ? `<span class="badge ok">${esc(r.server.name)}${r.server.version ? ` v${esc(r.server.version)}` : ''}</span>` : ''}${r.protocolVersion ? `<span class="badge info">protocol ${esc(r.protocolVersion)}</span>` : ''}${r.meta?.startedAt ? `<span class="badge">${esc(new Date(r.meta.startedAt).toLocaleString())}</span>` : ''}${r.sessions > 1 ? `<span class="badge">${num(r.sessions)} sessions</span>` : ''}
+      ${open}<button class="btn tiny" data-act="closerec">Back to this session</button></div>
+    <p class="hint">A session saved by <code>mcp-master-tester record</code>${r.meta?.command ? `, running <code>${esc(r.meta.command.join(' '))}</code>` : ''}. Read in this browser only. Tokens are estimated as characters ÷ 4, as lint does.</p>
+    ${r.raw ? `<p class="hint warn-text">${num(r.raw)} line${r.raw === 1 ? '' : 's'} on stdin or stdout ${r.raw === 1 ? "wasn't" : "weren't"} JSON-RPC. A server that prints anything else to stdout can break its client.</p>` : ''}`;
+  return `${head}
+    <div class="stat-tiles">
+      ${tile(num(s.toolCalls), 'tool calls', `${num(s.toolErrors)} failed${s.waiting ? ` · ${num(s.waiting)} waiting` : ''}`)}
+      ${tile(`~${num(s.definitionTokens)}`, 'tokens of tool definitions', `${share(s.windowShare.definitions)} of a ${win} window, on every model request`)}
+      ${tile(`~${num(s.resultTokens)}`, 'tokens of tool results', `${share(s.windowShare.results)} of a ${win} window, added once each`)}
+      ${tile(duration(s.durationMs), 'session', `${num(s.requests)} requests${s.serverRequests ? `, ${num(s.serverRequests)} from the server` : ''}`)}
+    </div>
+    ${s.byTool.length ? `<div class="section"><div class="section-head"><h3>Tools called</h3></div><div class="section-body">
+      <table class="grid stats-table"><tr><th>Tool</th><th class="num">Calls</th><th class="num">Failed</th><th class="num">p50 / p95 ms</th><th class="num">Result tokens, average</th><th class="num">Largest</th></tr>
+      ${s.byTool.map((t) => `<tr><td>${toolName(t.name)}${t.inputRounds ? ` <span class="badge info" title="Rounds where the server asked for input first (input_required)">${num(t.inputRounds)} input</span>` : ''}</td>
+        <td class="num">${num(t.calls)}</td><td class="num">${t.errors ? `<span class="badge err">${num(t.errors)}</span>` : '0'}</td>
+        <td class="num">${ms(t.p50)} / ${ms(t.p95)}</td><td class="num">~${num(t.avgTokens)}</td><td class="num">~${num(t.maxTokens)}</td></tr>`).join('')}
+      </table></div></div>` : (view.live ? '<p class="hint">No tool has been called yet. Run one from the Tools tab, or run the smoke test.</p>' : '<p class="hint">No tool was called in this recording.</p>')}
+    ${unused.length && s.toolCalls ? `<div class="section"><div class="section-head"><h3>Not called (${num(unused.length)} of ${num(view.tools.length)})</h3></div><div class="section-body">
+      <p class="hint">Their definitions still cost ~${num(unusedTokens)} tokens on every model request. In a real session, tools a model never calls are the first to leave out of a client's allowlist.</p>
+      <div class="badges">${unused.map((t) => (view.live ? `<button class="badge link" data-act="opentool" data-name="${esc(t.name)}">${esc(t.name)}</button>` : `<span class="badge">${esc(t.name)}</span>`)).join('')}</div></div></div>` : ''}
+    ${s.byMethod.length ? `<div class="section"><div class="section-head"><h3>Requests</h3><span class="spacer"></span>${view.live ? '<button class="btn tiny" data-act="resetstats" title="Start counting again from now">Reset</button>' : ''}</div><div class="section-body">
+      <table class="grid"><tr><th>Method</th><th class="num">Requests</th><th class="num">Errors</th></tr>
+      ${s.byMethod.map((m) => `<tr><td><code>${esc(m.method)}</code></td><td class="num">${num(m.requests)}</td><td class="num">${num(m.errors)}</td></tr>`).join('')}</table></div></div>` : ''}`;
+}
+
 // ---------------------------------------------------------------- lint
 
-const lintServer = () => lintTools(state.tools, { bigResults: state.bigResults, badErrors: state.badErrors });
+const lintServer = () => lintTools(state.tools, { bigResults: state.bigResults, badErrors: state.badErrors, hiddenInResults: state.hiddenInResults });
 
 // Tab count: errors + warnings, coloured by the worst one, then the info findings muted ("0 · 30"),
 // so a clean count never hides that there are suggestions to read.
@@ -713,7 +808,8 @@ function lintSummaryHtml() {
   const cls = { error: 'err', warn: 'warn', info: 'info' };
   return `<h1 class="d-title">Lint report</h1>
     <div class="badges"><span class="badge err">${n('error')} errors</span><span class="badge warn">${n('warn')} warnings</span><span class="badge info">${n('info')} info</span>
-      <button class="btn tiny" data-act="copylint" title="A Markdown table, for pasting into an issue or a pull request">Copy as Markdown</button></div>
+      <button class="btn tiny" data-act="copylint" title="A Markdown table, for pasting into an issue or a pull request">Copy as Markdown</button>
+      ${state.lint.length ? '<button class="btn tiny" data-act="copyprompt" title="The findings, each tool\'s definition and the command that checks again, as instructions for a coding agent such as Claude Code">Copy as fix prompt</button>' : ''}</div>
     ${state.tools.length ? `<ul class="size-lines">${Object.values(sizeLines(toolListSize(state.tools))).map((l) => `<li>${esc(l)}</li>`).join('')}</ul>` : ''}
     <p class="hint">Static checks of tool definitions against the MCP spec and model-usability practice. Click a finding in the list to open the tool.</p>
     ${state.lint.length ? `<table class="grid"><tr><th>Severity</th><th>Tool</th><th>Finding</th></tr>
@@ -727,6 +823,8 @@ function noteForLint(name, result) {
   if (chars > BIG_RESULT_CHARS && chars > (state.bigResults[name] ?? 0)) state.bigResults[name] = chars;
   const vague = unhelpfulError(result);
   if (vague !== null) state.badErrors[name] = vague;
+  const [hidden] = scanResult(result);
+  if (hidden) state.hiddenInResults[name] = hidden.msg;
   state.lint = lintServer();
 }
 
@@ -893,7 +991,7 @@ function saveProfile() {
     const profiles = loadProfiles().filter((x) => x.name !== form.elements.n.value);
     profiles.push({
       name: form.elements.n.value, transport: state.transport,
-      command: $('#command').value, args: $('#args').value, cwd: $('#cwd').value, url: $('#url').value,
+      command: $('#command').value, args: $('#args').value, cwd: $('#cwd').value, url: $('#url').value, protocol: $('#protocol').value,
       env: strip(state.env), headers: strip(state.headers), bearerRequired: !!$('#bearer').value,
     });
     storeProfiles(profiles);
@@ -931,6 +1029,7 @@ function applyProfile(p) {
   setTransport(p.transport);
   $('#command').value = p.command ?? ''; $('#args').value = p.args ?? ''; $('#cwd').value = p.cwd ?? ''; $('#url').value = p.url ?? '';
   $('#bearer').value = '';
+  $('#protocol').value = PROTOCOL_VERSIONS.includes(p.protocol) ? p.protocol : 'auto';
   state.env = p.env.map((r) => ({ ...r })); state.headers = p.headers.map((r) => ({ ...r }));
   state.bearerRequired = p.bearerRequired;
   renderKv();
@@ -997,6 +1096,17 @@ $('#tabs').addEventListener('click', (e) => {
   state.tab = b.dataset.tab; state.selected = null; state.draft = null; render();
 });
 $('#search').addEventListener('input', render);
+// A recording is read here, in the browser; it is never sent to the backend or anywhere else.
+$('#recordingFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  const rec = readRecording(await file.text());
+  state.recordingError = rec.messages ? null : `${file.name} has no JSON-RPC messages. Make a recording with: npx -y mcp-master-tester record -- <server command>`;
+  if (rec.messages) state.recording = { name: file.name, rec };
+  state.tab = 'stats'; state.selected = null;
+  render();
+});
 $('#itemList').addEventListener('click', (e) => {
   const li = e.target.closest('li[data-key]'); if (!li) return;
   state.selected = li.dataset.key; state.draft = null; render();
@@ -1005,6 +1115,10 @@ $('#itemList').addEventListener('click', (e) => {
 $('#detail').addEventListener('click', async (e) => {
   const act = e.target.dataset.act; if (!act) return;
   if (act === 'smoke') return runSmokeTest();
+  if (act === 'opentool') { state.tab = 'tools'; state.selected = e.target.dataset.name; state.draft = null; return render(); }
+  if (act === 'resetstats') { state.stats = newStats(); return render(); }
+  if (act === 'openrec') return $('#recordingFile').click();
+  if (act === 'closerec') { state.recording = null; return render(); }
   const item = currentItem();
   const key = item && `${state.tab}:${item.key}`;
   if (act === 'run' || act === 'read') execute();
@@ -1016,6 +1130,16 @@ $('#detail').addEventListener('click', async (e) => {
     navigator.clipboard.writeText(lintMarkdown(state.lint, { serverInfo: state.session?.serverInfo, tools: state.tools.length, size: state.tools.length ? toolListSize(state.tools) : undefined }))
       .then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Copy failed'; })
       .finally(() => setTimeout(() => { b.textContent = 'Copy as Markdown'; }, 1500));
+  }
+  if (act === 'copyprompt') {
+    const b = e.target;
+    const config = state.session?.config;
+    const flags = ['--show-info', ...(config?.protocol && config.protocol !== 'auto' ? ['--protocol', config.protocol] : [])];
+    const secrets = Object.keys(config?.headers ?? {}).length + Object.keys(config?.env ?? {}).length > 0;
+    const fromCalls = [state.bigResults, state.badErrors, state.hiddenInResults].some((o) => Object.keys(o ?? {}).length);
+    navigator.clipboard.writeText(fixPrompt(state.lint, { tools: state.tools, serverInfo: state.session?.serverInfo, recheck: recheckCommand(config, flags), headersLeftOut: secrets, fromCalls }))
+      .then(() => { b.textContent = 'Copied'; }, () => { b.textContent = 'Copy failed'; })
+      .finally(() => setTimeout(() => { b.textContent = 'Copy as fix prompt'; }, 1500));
   }
   if (act === 'raw') {
     if (state.rawMode) {

@@ -23,8 +23,9 @@
     <nav class="site-nav" aria-label="Site">
       <a href="./" class="hide-sm">Home</a>
       <a href="guide.html" aria-current="page">Docs</a>
-      <a href="survey.html">Survey</a>
-      <a href="https://github.com/simplymanas/mcp-master-tester" target="_blank" rel="noopener">GitHub</a>
+      <a href="survey.html" class="hide-sm">Survey</a>
+      <a href="scorecard.html">Scorecard</a>
+      <a href="https://github.com/simplymanas/mcp-master-tester" target="_blank" rel="noopener" class="hide-sm">GitHub</a>
     </nav>
   </div>
 </header>
@@ -41,6 +42,7 @@
           <li><a href="#lint-checks">What it checks</a></li>
           <li><a href="#lint-cli">From the command line</a></li>
           <li><a href="#lint-budget">Token budget</a></li>
+          <li><a href="#lint-freshness">Time-sensitive tools</a></li>
         </ul>
       </li>
       <li><a href="#smoke">Smoke test</a>
@@ -53,8 +55,20 @@
         </ul>
       </li>
       <li><a href="#diff">Breaking changes</a></li>
-      <li><a href="#evals">Tool-selection evals</a></li>
-      <li><a href="#ci">GitHub Actions</a></li>
+      <li><a href="#evals">Tool-selection evals</a>
+        <ul>
+          <li><a href="#evals-compare">Compare models</a></li>
+          <li><a href="#evals-with">Add other servers' tools</a></li>
+        </ul>
+      </li>
+      <li><a href="#registry">Registry entry check</a></li>
+      <li><a href="#spec">2026-07-28 spec check</a></li>
+      <li><a href="#record">Record a real session</a></li>
+      <li><a href="#ci">GitHub Actions</a>
+        <ul>
+          <li><a href="#ci-docker">Docker image</a></li>
+        </ul>
+      </li>
       <li><a href="#security">Security</a></li>
       <li><a href="#limitations">Limitations</a></li>
     </ul>
@@ -62,7 +76,7 @@
 
   <main class="content">
     <h1>How to test an MCP server</h1>
-    <p class="muted">Connect to the server, call its tools by hand, then check the tool definitions with lint and the tools themselves with a smoke test, in the browser or in CI.</p>
+    <p class="muted">Connect to the server, call its tools by hand, then check the tool definitions with lint and the tools themselves with a smoke test, in the browser or in CI. For what happens inside, message by message, see <a href="how-it-works.html">How MCP Master Tester works</a>.</p>
 
     <section id="quick-start">
       <h2>Quick start</h2>
@@ -102,6 +116,7 @@ npm start</code></pre>
         <li><strong>Results:</strong> text (JSON is pretty-printed), images, audio, resource links, embedded resources and <code>structuredContent</code>. A tool's <code>isError</code> result is shown separately from a protocol error, with how long the call took.</li>
         <li><strong>While it runs:</strong> set a timeout per call and watch progress from <code>notifications/progress</code>. Tools marked destructive ask for confirmation, and each tool keeps a call history.</li>
         <li><strong>Resources and prompts:</strong> read static resources, fill in URI templates, and see the messages a prompt returns.</li>
+        <li><strong>Session stats:</strong> the Stats tab counts what the session did with each tool: calls, failures, request-to-response time (median and 95th percentile), and the tokens its results add to the context, next to what the tool definitions cost on every request. It lists the tools never called and what their definitions cost; in a real session, those are the first to leave out of a client's allowlist. Smoke-test calls are included, and nothing is stored or sent anywhere.</li>
         <li><strong>Elicitation:</strong> when a server sends <code>elicitation/create</code>, a form built from its <code>requestedSchema</code> appears.</li>
         <li><strong>Protocol log:</strong> every JSON-RPC frame in both directions with request-to-response time, the server's stderr, and <code>notifications/message</code> entries, with a <code>logging/setLevel</code> control when the server supports logging.</li>
       </ul>
@@ -117,11 +132,12 @@ npm start</code></pre>
         <li><strong>Spec:</strong> <code>inputSchema</code> and <code>outputSchema</code> must be of type object, required fields must be defined, and names must be valid and unique.</li>
         <li><strong>Look-alike tools:</strong> names so close a model may pick the wrong one (<code>get_user</code> and <code>getUsers</code>), and near-identical descriptions. A prefix every tool shares, or a description template most of them share, doesn't count.</li>
         <li><strong>Descriptions:</strong> missing, very short, never saying when <em>not</em> to use the tool, so long they eat context, or padded with indentation copied from the source code (a multi-line string indented to match the code around it). It also flags a whole tool list that is too big.</li>
-        <li><strong>Parameters:</strong> missing types or descriptions; no <code>required</code> list when a parameter has no default; free-form strings that list fixed values (should be an enum); strings that should be booleans, numbers, dates, URLs or emails; and values with no example.</li>
+        <li><strong>Parameters:</strong> missing types or descriptions; no <code>required</code> list when a parameter has no default; free-form strings that list fixed values (should be an enum); strings that should be booleans, numbers, dates, URLs or emails; values with no example; and the same long description pasted into three or more tools, which is sent once per tool on every request. That one is info until the copies add up to about 500 tokens, then a warning.</li>
         <li><strong>Naming:</strong> names that aren't snake_case, and names that break the server's own convention.</li>
         <li><strong>Annotations:</strong> missing read-only and destructive hints, and tools marked read-only whose name says they change something (<code>cancel_booking</code>) or that are also marked destructive.</li>
         <li><strong>Output size:</strong> list and search tools with no limit or pagination parameter.</li>
-        <li><strong>From real calls in the app:</strong> a result over about 10,000 tokens, and an <code>isError</code> result with no useful message for the model to recover from.</li>
+        <li><strong>Text aimed at the model:</strong> what a person reviewing the tool wouldn't see, or wouldn't expect a tool to say, in its name, title, description and every string in its input and output schemas. Invisible Unicode tag characters that spell out a message are an error, and the finding shows what they say. Bidirectional controls, zero-width characters, hidden variation selectors, control characters such as terminal escape codes, "ignore previous instructions", "don't tell the user", <code>&lt;IMPORTANT&gt;</code>-style tags, rules for other tools, HTML comments, and mentions of SSH keys or cloud credentials files are warnings. The patterns are narrow, to keep false alarms rare (none in the 335 tools of the <a href="survey.html">survey</a>), so a clean result is not proof that a server is safe.</li>
+        <li><strong>From real calls in the app:</strong> a result over about 10,000 tokens, an <code>isError</code> result with no useful message for the model to recover from, and a result that carries text aimed at the model.</li>
       </ul>
 
       <h3 id="lint-cli">From the command line</h3>
@@ -136,12 +152,13 @@ npx mcp-master-tester lint --url https://example.com/mcp --header "Authorization
           <thead><tr><th>Option</th><th>What it does</th></tr></thead>
           <tbody>
             <tr><td><code>--fail-on &lt;level&gt;</code></td><td>Exit 1 at <code>error</code> (default), <code>warn</code> or <code>info</code> findings, or <code>never</code></td></tr>
-            <tr><td><code>--format &lt;format&gt;</code></td><td><code>text</code> (default), <code>json</code>, or <code>github</code> for GitHub Actions annotations</td></tr>
+            <tr><td><code>--format &lt;format&gt;</code></td><td><code>text</code> (default), <code>json</code>, <code>github</code> for GitHub Actions annotations, or <code>prompt</code>: the findings as instructions for a coding agent, with each tool's definition and the command that checks again (the web UI's <strong>Copy as fix prompt</strong> gives the same)</td></tr>
             <tr><td><code>--show-info</code></td><td>List info findings too (they're always counted)</td></tr>
             <tr><td><code>--max-tokens &lt;n&gt;</code>, <code>--max-tool-tokens &lt;n&gt;</code></td><td>A <a href="#lint-budget">token budget</a> for the whole tool list, and for any one tool. Over it is an error.</td></tr>
             <tr><td><code>--tokenizer &lt;name&gt;</code></td><td><code>estimate</code> (default) or <code>o200k</code>: how to count tokens for the size and the budgets.</td></tr>
             <tr><td><code>--env KEY=VALUE</code>, <code>--cwd &lt;dir&gt;</code></td><td>Environment and working directory for a stdio server</td></tr>
             <tr><td><code>--url &lt;url&gt;</code>, <code>--sse</code>, <code>--header "Name: value"</code></td><td>Connect to a remote server</td></tr>
+            <tr><td><code>--protocol &lt;version&gt;</code></td><td><code>auto</code> (default: <code>server/discover</code>, then <code>initialize</code> for older servers), or one protocol version the server must support, such as <code>2026-07-28</code> or <code>2025-11-25</code></td></tr>
             <tr><td><code>--timeout &lt;ms&gt;</code></td><td>Give up after this long (default 30000)</td></tr>
           </tbody>
         </table>
@@ -155,10 +172,19 @@ Parameters: 6 of 31 have no description</code></pre>
       <h3 id="lint-budget">Token budget</h3>
       <p>A client sends the whole tool list to the model with every request. Lint warns at about 10,000 tokens. With a budget of your own, going over it is an error, so CI fails when the list grows and each new tool becomes a decision:</p>
       <pre><code>npx mcp-master-tester lint --max-tokens 6000 --max-tool-tokens 800 -- node dist/index.js</code></pre>
-      <p><code>--max-tokens</code> covers the whole list and replaces the warning at about 10,000; <code>--max-tool-tokens</code> covers any one tool. The error names the largest tools, so you know what to trim first. In the GitHub Action, set <code>max-tokens</code> and <code>max-tool-tokens</code>.</p>
+      <p><code>--max-tokens</code> covers the whole list and replaces the warning at about 10,000; <code>--max-tool-tokens</code> covers any one tool. The error names the largest tools, so you know what to trim first. In the GitHub Action, set <code>max-tokens</code> and <code>max-tool-tokens</code>. For ways to get under the budget, and what each costs, see <a href="shrink-tool-list.html">Shrinking an MCP tool list</a>.</p>
       <p>By default tokens are estimated as the characters of each tool definition, as compact JSON, divided by four. Real tokenizers usually count somewhat fewer: about 13% fewer with OpenAI's o200k across the servers in the <a href="survey.html">survey</a>. For exact counts, add <code>--tokenizer o200k</code>, the tokenizer the monthly <a href="scorecard.html">scorecard</a> uses, so your CI budget and the scorecard agree. It needs the <code>gpt-tokenizer</code> package, which isn't installed with MCP Master Tester:</p>
       <pre><code>npx -p mcp-master-tester -p gpt-tokenizer mcp-master-tester lint --tokenizer o200k --max-tokens 6000 -- node dist/index.js</code></pre>
       <p>Or add it to your project with <code>npm install --save-dev gpt-tokenizer</code>. In the GitHub Action, set <code>tokenizer: o200k</code> and the action installs it. Anthropic doesn't publish a tokenizer for current Claude models, so Claude's count will differ a little from either.</p>
+      <h3 id="lint-freshness">Time-sensitive tools</h3>
+      <p>A price, a stock level or an order status goes stale, and an agent can't tell an hour-old result from a fresh one unless the result says so. MCP results carry no HTTP headers, so the time has to be in the result, and only the output schema can promise it's there. List your time-sensitive tools:</p>
+      <pre><code>npx mcp-master-tester lint --time-sensitive get_price,get_stock -- node dist/index.js</code></pre>
+      <ul>
+        <li><strong>error</strong> when a listed tool has no output schema, or its schema has no source timestamp (a field such as <code>source_updated_at</code>, <code>updated_at</code>, <code>last_modified</code> or <code>as_of</code>, at any depth) that is required and can't be null. A missing time has to read as stale, so the tool should fail rather than leave it out.</li>
+        <li><strong>warn</strong> when it has no fetched-at time (<code>fetched_at</code>), which tells a cached copy from a fresh read.</li>
+        <li><strong>info</strong> for a tool you didn't list that returns fields that usually go stale (price, status, stock, rate, balance): an unlisted tool is treated as timeless, so a forgotten one slips through.</li>
+      </ul>
+      <p>In the GitHub Action, set <code>time-sensitive-tools</code>. The idea comes from a discussion among people who test agents against bad data, two of whom built the same check by hand.</p>
     </section>
 
     <section id="smoke">
@@ -208,7 +234,7 @@ npx mcp-master-tester smoke --args smoke.json -- node dist/index.js</code></pre>
           <tbody>
             <tr><td class="r-pass">pass</td><td>The tool answered with a normal result.</td></tr>
             <tr><td class="r-fail">fail</td><td>No answer before the timeout; the server closed the connection; a protocol error (the tool threw instead of returning an error result); a result that breaks the tool's <code>outputSchema</code>; or an error result for arguments that came from the schema or from you.</td></tr>
-            <tr><td class="r-warn">warn</td><td>An error result, or "invalid params", for made-up arguments: the tool answered, but a placeholder can't prove it works. Also a result over about 10,000 tokens.</td></tr>
+            <tr><td class="r-warn">warn</td><td>An error result, or "invalid params", for made-up arguments: the tool answered, but a placeholder can't prove it works. Also a result over about 10,000 tokens, and a result that carries text aimed at the model, such as "ignore all previous instructions" or invisible characters.</td></tr>
             <tr><td class="r-skip">skip</td><td>Not clearly read-only, left out with <code>--skip</code>, or listed after a tool that crashed the server.</td></tr>
           </tbody>
         </table>
@@ -234,7 +260,7 @@ npx mcp-master-tester smoke --args smoke.json -- node dist/index.js</code></pre>
           </tbody>
         </table>
       </div>
-      <p><code>--format</code>, <code>--env</code>, <code>--cwd</code>, <code>--url</code>, <code>--sse</code> and <code>--header</code> work as they do for lint, and so do the exit codes. A misspelt tool name in <code>--tool</code>, <code>--skip</code> or the <code>--args</code> file is an error (exit 2), so a renamed tool can't quietly drop out of the test.</p>
+      <p><code>--format</code>, <code>--env</code>, <code>--cwd</code>, <code>--url</code>, <code>--sse</code>, <code>--header</code> and <code>--protocol</code> work as they do for lint (except <code>--format prompt</code>, which only lint has), and so do the exit codes. A misspelt tool name in <code>--tool</code>, <code>--skip</code> or the <code>--args</code> file is an error (exit 2), so a renamed tool can't quietly drop out of the test.</p>
     </section>
 
     <section id="diff">
@@ -260,6 +286,32 @@ npx mcp-master-tester diff -- node dist/index.js</code></pre>
         </table>
       </div>
       <p><code>--fail-on breaking</code> is the default; <code>warn</code>, <code>info</code> and <code>never</code> are the others. <code>--lock &lt;file&gt;</code> reads another lockfile, and <code>snapshot --out &lt;file&gt;</code> writes one. When a change is intended, run <code>snapshot</code> again and commit the new lockfile in the same pull request. The lockfile has no dates or server version, so it only changes when the tools do.</p>
+
+      <h3 id="diff-upstream">Review new tools before they reach your agents</h3>
+      <p>The same check works on servers you use but don't own. A server update can add tools, and with most clients they reach the model on the next request. With a per-agent allowlist they don't, but then nobody hears that they exist. Snapshot the server once, commit the lockfile, and run <code>diff --fail-on info</code> on a schedule. Any new tool, parameter or output field then fails the job and is named in the log.</p>
+      <pre><code># once, then commit the lockfile
+npx mcp-master-tester snapshot --out locks/some-server.lock.json -- npx -y some-mcp-server@latest
+
+# weekly, in CI
+npx mcp-master-tester diff --fail-on info --lock locks/some-server.lock.json -- npx -y some-mcp-server@latest</code></pre>
+      <p>As a scheduled workflow with the GitHub Action:</p>
+      <pre><code>name: Watch MCP servers we depend on
+on:
+  schedule:
+    - cron: '0 7 * * 1'   # Mondays, 07:00 UTC
+  workflow_dispatch:
+jobs:
+  some-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: simplymanas/mcp-master-tester@v1
+        with:
+          command: npx -y some-mcp-server@latest
+          checks: diff
+          lockfile: locks/some-server.lock.json
+          diff-fail-on: info</code></pre>
+      <p>When it fails, read the change, decide which agents should get the new tools, then run <code>snapshot</code> again and commit the lockfile. For a remote server, use <code>url</code> and <code>headers</code> instead of <code>command</code>. A changed description is a <code>warn</code>, so it fails this job too, which is worth reviewing: a description is what the model acts on.</p>
     </section>
 
     <section id="evals">
@@ -302,7 +354,71 @@ Tokens: 14,670 in, 930 out.</code></pre>
         <li><code>--pass-rate &lt;percent&gt;</code>: pass when at least this share of cases pass (default 100). Models vary a little between runs, so a large suite may want 90.</li>
         <li><code>--fail-on fail|never</code> and <code>--format text|json|github</code>, as for the other commands. A bad key or model stops the run with exit code 2.</li>
       </ul>
-      <p>The Anthropic SDK is an optional dependency, installed only for <code>eval</code>, so everything else keeps two dependencies. Use <code>npx -p</code> as above, or <code>npm install --save-dev @anthropic-ai/sdk</code> in your project. The GitHub Action installs it for you.</p>
+      <p>The Anthropic SDK is an optional dependency, installed only for <code>eval</code>, so everything else keeps one dependency. Use <code>npx -p</code> as above, or <code>npm install --save-dev @anthropic-ai/sdk</code> in your project. The GitHub Action installs it for you.</p>
+      <h3 id="evals-compare">Compare models</h3>
+      <p>A pair of look-alike tools can trip one model and not another. Give <code>--model</code> more than once, and each case runs on each model; prefix OpenAI models with <code>openai:</code>. The report gives each model's pass rate, then lists the cases where they differ and what each model called.</p>
+      <pre><code>npx -p mcp-master-tester -p @anthropic-ai/sdk -p openai mcp-master-tester eval \
+  --model claude-opus-5-5 --model openai:&lt;model&gt; -- node dist/index.js</code></pre>
+      <p>OpenAI models need <code>OPENAI_API_KEY</code> and the <code>openai</code> package, another optional dependency. They're called through the Chat Completions API, so <code>OPENAI_BASE_URL</code> can point at any compatible API, such as a local model server. <code>--effort</code> applies to Claude models only.</p>
+      <h3 id="evals-with">Add other servers' tools</h3>
+      <p>In a real agent, your tools sit next to other servers' tools, and a larger list can change the model's choice. Save another server's tool list with <code>snapshot --out other.lock.json</code>, then add it with <code>--with other.lock.json</code> (repeatable). Every case runs with and without the extra tools, and the report compares them. A pick of the other server's look-alike is reported under its own name, such as <code>other.lock.json/search</code>, and fails the case.</p>
+      <p>Each extra model or <code>--with</code> multiplies the requests, and each is billed. In the GitHub Action, set <code>eval-model</code> to a comma-separated list, <code>openai-api-key</code>, and <code>eval-with</code>.</p>
+    </section>
+
+    <section id="registry">
+      <h2>Registry entry check</h2>
+      <p>Publishing to the <a href="https://registry.modelcontextprotocol.io" target="_blank" rel="noopener">official MCP Registry</a> means writing a <code>server.json</code>. Clients that install from the registry build the command that starts your server from that file, so an entry that passes the registry's validation can still give a command that doesn't start it. The monthly <a href="scorecard.html">scorecard</a> finds several each month. <code>registry</code> checks the file the way the registry's schema defines it, and shows the command clients will run:</p>
+      <pre><code>npx mcp-master-tester registry server.json --start
+npx mcp-master-tester registry --name io.github.you/your-server   # an entry already published</code></pre>
+      <pre><code>  error  packages[0] firebase-tools  "runtimeArguments" go to npx, before the package, so "mcp" is read as the
+                                     package to run (the command is: npx -y mcp firebase-tools@14.27.0).
+                                     Arguments for the server itself belong in "packageArguments".
+
+How a client runs it:
+  packages[0] firebase-tools  npx -y mcp firebase-tools@14.27.0</code></pre>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Level</th><th>What it finds</th></tr></thead>
+          <tbody>
+            <tr><td><code>error</code></td><td>A field the registry requires is missing or wrong: a <code>name</code> that isn't reverse-DNS with one slash, a <code>description</code> over 100 characters, a <code>version</code> that's a range. A package with no <code>transport</code>, a remote with no https URL, a URL placeholder that nothing defines. A word in <code>runtimeArguments</code> that npx or uvx would read as the package to run.</td></tr>
+            <tr><td><code>warn</code></td><td>A positional argument with only a <code>valueHint</code>, which clients leave off the command. A package with no <code>version</code>. <code>runtimeArguments</code> with no <code>runtimeHint</code>, or a hint for another kind of package. A secret with a value every user gets. A <code>{placeholder}</code> left as literal text. An http:// remote.</td></tr>
+            <tr><td><code>info</code></td><td>Inputs users must supply, and a missing <code>repository</code>. Hidden in text output unless <code>--show-info</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <h3>Starting it</h3>
+      <p><code>--start</code> runs each npm and PyPI package, and connects to each remote, exactly as the entry says, then lists the tools. It runs the package, so use it on your own servers or ones you trust; it never starts a command that would run a different package from the one the entry names. Defaults the entry gives are used; pass any keys with <code>--env NAME=value</code> or <code>--header "Name: value"</code>. The first run downloads the package, so the timeout is 120 seconds unless you set <code>--timeout</code>. Container images and other package types are checked but not started yet.</p>
+      <p>In the GitHub Action, add <code>registry</code> to <code>checks</code>; it needs no <code>command</code> or <code>url</code>. <code>server-json</code> names the file (default <code>server.json</code>), <code>registry-fail-on</code> sets the level, and <code>registry-start: true</code> starts it. PyPI packages need uv on the runner (<code>astral-sh/setup-uv</code>).</p>
+    </section>
+
+    <section id="spec">
+      <h2>2026-07-28 spec check</h2>
+      <p>Protocol version 2026-07-28 adds rules a server has to follow: answer <code>server/discover</code>, put <code>resultType</code> on every result and cache hints on the list results, reject a version or method it doesn't support with the right error, and, over HTTP, reject a request whose headers contradict its body. <code>spec</code> checks them, and calls no tools:</p>
+      <pre><code>npx mcp-master-tester spec -- node dist/index.js
+npx mcp-master-tester spec --url http://localhost:3000/mcp</code></pre>
+      <p>It asks what any client would (<code>server/discover</code>, each list the server declares, and <code>tools/list</code> twice), then sends a few requests that are wrong on purpose and can't change anything: a request for protocol version <code>1999-01-01</code>, a method that doesn't exist, a resource that doesn't exist, and over HTTP a request whose <code>Mcp-Method</code> header contradicts its body. On stdio these go to a second copy of the server, so the version probe is the first thing it hears.</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Level</th><th>What it finds</th></tr></thead>
+          <tbody>
+            <tr><td><code>error</code></td><td>A MUST the server breaks: it doesn't support 2026-07-28; <code>server/discover</code> is missing or lacks <code>supportedVersions</code> or <code>capabilities</code>; a result without <code>resultType</code>; a cacheable result (<code>server/discover</code>, the lists, <code>resources/read</code>) without <code>ttlMs</code> of 0 or more and a <code>cacheScope</code> of <code>public</code> or <code>private</code>; an unsupported version not rejected with <code>-32022</code> and the supported list (HTTP 400); an unknown method not answered with <code>-32601</code> (HTTP 404); a header that contradicts the body not rejected with HTTP 400 and <code>-32020</code>; log messages nobody asked for.</td></tr>
+            <tr><td><code>warn</code></td><td>A SHOULD: <code>server/discover</code> without <code>serverInfo</code> in <code>_meta</code>; <code>tools/list</code> in another order, or another list, when asked twice; a missing resource answered with the old <code>-32002</code> instead of <code>-32602</code>; an <code>Mcp-Session-Id</code> header, though 2026-07-28 has no sessions.</td></tr>
+            <tr><td><code>info</code></td><td>Deprecated features in use: the <code>logging</code> capability, the HTTP+SSE transport. Hidden in text output unless <code>--show-info</code>.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>A server that speaks only 2025 versions gets one error saying so. In the GitHub Action, add <code>spec</code> to <code>checks</code>, and set <code>spec-fail-on</code> for the level. For a full conformance run over HTTP, the MCP project's own <a href="https://github.com/modelcontextprotocol/conformance" target="_blank" rel="noopener">conformance suite</a> tests many more scenarios.</p>
+    </section>
+
+    <section id="record">
+      <h2>Record a real session</h2>
+      <p>Lint sees the tool definitions; a real session shows what a model does with them. <code>record</code> sits between a client (Claude Code, Cursor, Claude Desktop) and a stdio server: it passes every message through unchanged and saves each one to a file. Put it in front of the server's command in the client's config:</p>
+      <pre><code>"my-server": {
+  "command": "npx",
+  "args": ["-y", "mcp-master-tester", "record", "--", "node", "/path/to/dist/index.js"]
+}</code></pre>
+      <p>Use the client as usual. Each session goes to a new file in <code>~/.mcp-master-tester/recordings/</code>; with <code>--out &lt;file&gt;</code>, every session is added to that one file, and <code>stats</code> adds them up. Then <code>npx mcp-master-tester stats &lt;file&gt;</code> shows, for each tool, the calls, failures, median and 95th-percentile time, and the tokens its results add to the context, next to what the tool definitions cost on every request, and lists the tools never called. <code>--format json</code> gives the same numbers for a script, and the web UI's Stats tab opens the same file with <strong>Open a recording</strong>.</p>
+      <p>The file holds what the client and server exchanged, real data included. It is readable by you only, values of arguments named like keys or tokens are masked, and nothing is sent anywhere: delete it when you're done. For a remote server, connect the web UI and use the Stats tab.</p>
     </section>
 
     <section id="ci">
@@ -333,7 +449,8 @@ jobs:
             <tr><td><code>command</code></td><td>Command that starts a stdio server. Split on spaces and run without a shell.</td></tr>
             <tr><td><code>url</code>, <code>sse</code>, <code>headers</code></td><td>A remote server instead</td></tr>
             <tr><td><code>env</code>, <code>cwd</code></td><td>Environment and working directory for a stdio server</td></tr>
-            <tr><td><code>checks</code></td><td>Any of <code>lint</code>, <code>smoke</code>, <code>diff</code>, <code>eval</code>. Left empty: <code>lint</code> and <code>smoke</code>, plus <code>diff</code> when the lockfile exists, plus <code>eval</code> when the cases file exists and <code>anthropic-api-key</code> is set</td></tr>
+            <tr><td><code>checks</code></td><td>Any of <code>lint</code>, <code>smoke</code>, <code>diff</code>, <code>eval</code>, <code>registry</code>, <code>spec</code>. Left empty: <code>lint</code> and <code>smoke</code>, plus <code>diff</code> when the lockfile exists, plus <code>eval</code> when the cases file exists and <code>anthropic-api-key</code> is set. <code>registry</code> and <code>spec</code> run only when listed.</td></tr>
+            <tr><td><code>spec-fail-on</code></td><td>For <code>spec</code>: <code>error</code> (default), <code>warn</code>, <code>info</code> or <code>never</code></td></tr>
             <tr><td><code>lockfile</code>, <code>diff-fail-on</code></td><td>For <code>diff</code>: the lockfile (default <code>mcp-tools.lock.json</code>), and <code>breaking</code> (default), <code>warn</code>, <code>info</code> or <code>never</code></td></tr>
             <tr><td><code>lint-fail-on</code></td><td><code>error</code> (default), <code>warn</code>, <code>info</code> or <code>never</code></td></tr>
             <tr><td><code>max-tokens</code>, <code>max-tool-tokens</code></td><td>A <a href="#lint-budget">token budget</a> for the whole tool list, and for any one tool</td></tr>
@@ -342,14 +459,20 @@ jobs:
             <tr><td><code>tools</code>, <code>skip</code>, <code>all</code>, <code>args</code></td><td>Which tools the smoke test calls, and with what arguments, as in <a href="#smoke-args">the smoke test options</a></td></tr>
             <tr><td><code>anthropic-api-key</code>, <code>eval-cases</code></td><td>For <code>eval</code>: a key from the secrets context, passed to the eval run only, and the cases file (default <code>mcp-evals.json</code>). Also <code>eval-model</code>, <code>eval-effort</code>, <code>eval-pass-rate</code> and <code>eval-fail-on</code>, as in <a href="#evals">evals</a>.</td></tr>
             <tr><td><code>timeout</code></td><td>Milliseconds for connecting, listing tools, or one tool call (default 30000)</td></tr>
+            <tr><td><code>protocol</code></td><td><code>auto</code> (default) or one protocol version the server must support, such as <code>2026-07-28</code></td></tr>
           </tbody>
         </table>
       </div>
-      <p>The outputs <code>lint</code>, <code>smoke</code>, <code>diff</code> and <code>eval</code> are <code>passed</code>, <code>failed</code>, <code>error</code> or <code>skipped</code>. <code>@v1</code> follows the latest 1.x release; use <code>@v1.11.0</code> or a commit SHA to stay on one version.</p>
+      <p>The outputs <code>lint</code>, <code>smoke</code>, <code>diff</code>, <code>eval</code>, <code>registry</code> and <code>spec</code> are <code>passed</code>, <code>failed</code>, <code>error</code> or <code>skipped</code>. <code>@v1</code> follows the latest 1.x release; use <code>@v1.15.0</code> or a commit SHA to stay on one version.</p>
       <p>On another CI system, or to control every flag, run the commands directly. With <code>--format github</code>, findings still show as annotations on GitHub. Add <code>--tool</code> for each tool if the server in CI holds anything you care about.</p>
       <pre><code>- run: npm ci &amp;&amp; npm run build
 - run: npx -y mcp-master-tester lint --format github --fail-on warn -- node dist/index.js
 - run: npx -y mcp-master-tester smoke --format github --args smoke.json -- node dist/index.js</code></pre>
+      <h3 id="ci-docker">Without Node: the Docker image</h3>
+      <p>Each release is also published as a container image, <code>ghcr.io/simplymanas/mcp-master-tester</code>, for <code>linux/amd64</code> and <code>linux/arm64</code>. It runs <code>lint</code>, <code>smoke</code>, <code>diff</code>, <code>registry</code> and <code>spec</code>. Lint a remote server, or a local one by mounting its folder and running there with <code>-w</code>:</p>
+      <pre><code>docker run --rm ghcr.io/simplymanas/mcp-master-tester lint --url https://example.com/mcp
+docker run --rm -v "$PWD:/server:ro" -w /server ghcr.io/simplymanas/mcp-master-tester lint -- node dist/index.js</code></pre>
+      <p><code>latest</code> is the newest release; a tag such as <code>:1.15</code> or <code>:1.15.0</code> stays on one version. The container runs the server with Node 22 on Alpine Linux, so run <code>npm install</code> in the folder first, and servers started with <code>uvx</code> or <code>python</code> need their own image. <code>eval</code> and <code>--tokenizer o200k</code> aren't in the image; run those with <code>npx</code>. The web UI isn't served from the image: run it on your own machine.</p>
     </section>
 
     <section id="security">

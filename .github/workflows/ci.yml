@@ -8,6 +8,10 @@ on:
   # request opened by a workflow doesn't start other workflows by itself.
   workflow_dispatch:
 
+# Every job only reads the repository. Pull requests from forks get a read-only token anyway.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -72,3 +76,23 @@ jobs:
           test "$CHANGED_DIFF" = failed
           test "$BROKEN_LINT" = failed && test "$BROKEN_OUTCOME" = failure
           test "$EVAL" = passed
+
+  # The container image: build it from the Dockerfile, then lint a fixture server inside it.
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the image
+        run: docker build -t mcp-master-tester .
+      - name: Lint a server inside the image
+        run: >
+          docker run --rm
+          -v "$PWD/test/fixtures:/app/fixtures:ro"
+          mcp-master-tester lint --fail-on error -- node /app/fixtures/smoke-server.js
+      # As the README shows: run in the mounted folder with -w, where diff finds the lockfile.
+      - name: Diff a server in its own folder inside the image
+        run: >
+          docker run --rm
+          -v "$PWD/test/fixtures:/app/fixtures:ro"
+          -w /app/fixtures
+          mcp-master-tester diff --lock smoke-server.lock.json -- node smoke-server.js

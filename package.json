@@ -1,7 +1,7 @@
 {
   "name": "mcp-master-tester",
-  "version": "1.11.0",
-  "description": "Debug any MCP server in a local web UI, then guard it in CI with lint and a smoke test. stdio, Streamable HTTP and SSE; schema-driven tool forms, elicitation, auth prompts and a live JSON-RPC log; a GitHub Action.",
+  "version": "1.15.0",
+  "description": "Debug any MCP server in a local web UI, then guard it in CI: lint with a token budget, a smoke test, a lockfile diff that catches breaking changes, tool-selection evals, a registry entry check and a 2026-07-28 spec check, with hidden instructions flagged and findings as a fix prompt for a coding agent. Record a real session to see how the tools were used. MCP 2026-07-28 and 2025 versions; stdio, Streamable HTTP and SSE; a GitHub Action and a Docker image.",
   "type": "module",
   "bin": {
     "mcp-master-tester": "cli.js"
@@ -9,6 +9,7 @@
   "files": [
     "cli.js",
     "server.js",
+    "record.js",
     "public"
   ],
   "scripts": {
@@ -23,7 +24,24 @@
     "inspector",
     "testing",
     "json-rpc",
-    "developer-tools"
+    "developer-tools",
+    "lint",
+    "smoke-test",
+    "ci",
+    "github-action",
+    "lockfile",
+    "breaking-changes",
+    "evals",
+    "tool-selection",
+    "token-budget",
+    "ai-agents",
+    "mcp-registry",
+    "server-json",
+    "mcp-2026-07-28",
+    "spec-compliance",
+    "docker",
+    "prompt-injection",
+    "session-recording"
   ],
   "author": "@simplymanas",
   "license": "MIT",
@@ -39,12 +57,12 @@
     "node": ">=20"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.0",
-    "express": "^5.2.1"
+    "@modelcontextprotocol/client": "^2.4.0"
   },
   "peerDependencies": {
     "@anthropic-ai/sdk": "^1.13.0",
-    "gpt-tokenizer": "^4.1.2"
+    "gpt-tokenizer": "^4.1.2",
+    "openai": "^7.0.0"
   },
   "peerDependenciesMeta": {
     "@anthropic-ai/sdk": {
@@ -52,11 +70,16 @@
     },
     "gpt-tokenizer": {
       "optional": true
+    },
+    "openai": {
+      "optional": true
     }
   },
   "devDependencies": {
     "@anthropic-ai/sdk": "^1.13.0",
+    "@modelcontextprotocol/server": "^2.4.0",
     "@modelcontextprotocol/server-everything": "^2026.8.31",
-    "gpt-tokenizer": "^4.1.2"
+    "gpt-tokenizer": "^4.1.2",
+    "openai": "7.68.0"
   }
 }

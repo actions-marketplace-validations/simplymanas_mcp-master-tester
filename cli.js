@@ -6,19 +6,29 @@
 //   mcp-master-tester snapshot [...]  save the tool list to a lockfile
 //   mcp-master-tester diff [...]      compare the tool list with the lockfile, flag breaking changes
 //   mcp-master-tester eval [...]      check that a model picks the right tool for each test request
-// lint, smoke, diff and eval exit non-zero on findings, for CI.
+//   mcp-master-tester registry [...]  check a server.json and the command it gives clients
+//   mcp-master-tester spec [...]      check the server against the rules of MCP protocol version 2026-07-28
+//   mcp-master-tester record [...]    sit between a client and a stdio server and save the session to a file
+//   mcp-master-tester stats <file>    how a recorded session used the tools
+// lint, smoke, diff, eval and registry exit non-zero on findings, for CI.
 // Author: @simplymanas
 
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { parseArgs } from 'node:util';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
+import { Client, StreamableHTTPClientTransport, SSEClientTransport } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { versionNegotiation, protocolOptions, PROTOCOL_HELP } from './public/protocol.js';
+import { checkSpec, requestMeta, PROBES, SPEC_VERSION } from './public/spec.js';
+import { readRecording, summarize, CONTEXT_WINDOW } from './public/stats.js';
+import { record } from './record.js';
 import { lintTools, toolListSize, sizeLines } from './public/lint.js';
+import { fixPrompt, recheckCommand } from './public/prompt.js';
 import { planSmoke, runSmoke, countSmoke, smokeFailed, untestedTools, NOT_READ_ONLY } from './public/smoke.js';
 import { snapshotTools, lockfileText, parseLockfile, diffTools, DEFAULT_LOCKFILE, DIFF_LEVELS } from './public/diff.js';
-import { parseCases, unknownTools, toApiTools, judgeCase, countEval, passRate, mixUps, caseLabel, shortText, DEFAULT_CASES, DEFAULT_MODEL, EVAL_SYSTEM } from './public/evals.js';
+import { checkServerJson, shellLine, REGISTRY_API } from './public/registry.js';
+import { parseCases, unknownTools, toApiTools, judgeCase, countEval, passRate, mixUps, caseLabel, shortText, DEFAULT_CASES, DEFAULT_MODEL, EVAL_SYSTEM,
+  parseModel, toOpenAITools, fromOpenAI, lockfileTools, differences } from './public/evals.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const SEVERITIES = ['error', 'warn', 'info'];
@@ -32,18 +42,29 @@ Usage:
   mcp-master-tester snapshot [options] <server>   Save the tool list to a lockfile, to commit
   mcp-master-tester diff     [options] <server>   Compare the tool list with the lockfile
   mcp-master-tester eval     [options] <server>   Check that a model picks the right tool for each request
+  mcp-master-tester registry [options] [file]     Check a server.json (default ./server.json) for the
+                                                  MCP Registry, and the command it gives clients
+  mcp-master-tester spec     [options] <server>   Check the server against the rules of MCP protocol
+                                                  version 2026-07-28 (calls no tools)
+  mcp-master-tester record   [--out <file>] -- <command> [args...]
+                                                  Put this in front of a stdio server in a client's
+                                                  config: it passes everything through and saves the
+                                                  session to a file, for stats
+  mcp-master-tester stats    [options] <file>     How a recorded session used the tools
 
 <server> is one of:
   -- <command> [args...]   A stdio server, for example: -- node dist/index.js
   --url <url>              A Streamable HTTP server (add --sse for the legacy SSE transport)
 
 Options for every command:
-  --format <format>     text (default), json, or github (GitHub Actions annotations)
+  --format <format>     text (default), json, or github (GitHub Actions annotations).
+                        lint also has prompt: the findings as instructions for a coding agent
   --env KEY=VALUE       Environment variable for a stdio server (repeatable)
   --cwd <dir>           Working directory for a stdio server
   --header "Name: value"  HTTP header (repeatable), e.g. --header "Authorization: Bearer $TOKEN"
   --timeout <ms>        Give up on connecting, listing tools, or one tool call after this long
                         (default 30000)
+  --protocol <version>  ${PROTOCOL_HELP}
 
 lint options:
   --fail-on <level>     Exit 1 when there are findings at this level or worse:
@@ -55,6 +76,9 @@ lint options:
   --tokenizer <name>    How to count tokens for the size and the budgets: estimate (default,
                         characters of compact JSON / 4) or o200k (OpenAI's tokenizer, exact;
                         needs the gpt-tokenizer package, see the README)
+  --time-sensitive <tool>  A tool whose results go stale, such as prices, stock or statuses
+                        (repeatable, or comma-separated). Its outputSchema must declare a required,
+                        non-null source timestamp, so a stale result can't look current.
 
 smoke options:
   --all                 Also run tools that aren't clearly read-only. They may change data.
@@ -78,17 +102,50 @@ diff options:
                         that can fail existing callers or clients. warn: a changed description,
                         annotation or default, or a change it can't classify. info: additions.
 
-eval options (calls the Anthropic API with your key; nothing is called on the server):
+eval options (calls the model's API with your key; nothing is called on the server):
   --cases <file>        Test requests and the tool each should lead to (default ${DEFAULT_CASES}):
                         [{ "prompt": "Weather in Paris?", "expect": "get_weather", "args": { "city": "Paris" } }]
                         "expect" can be a list of acceptable tools, or null when no tool fits.
-  --model <id>          Model to test with (default: "model" in the cases file, else ${DEFAULT_MODEL})
-  --effort <level>      Effort for the model: low, medium, high, xhigh or max (default: the model's own)
+  --model <id>          Model to test with (default: "model" in the cases file, else ${DEFAULT_MODEL}).
+                        Prefix OpenAI models with "openai:". Repeat it (or comma-separate) to compare
+                        models: each case runs on each, and the report lists the cases they disagree on.
+  --with <lockfile>     Add another server's tools (a lockfile from snapshot) as distractors, as when
+                        an agent has several servers. Cases run with and without them. Repeatable.
+  --effort <level>      Effort for Claude models: low, medium, high, xhigh or max (default: the model's own)
   --pass-rate <percent> Pass when at least this share of cases pass (default 100). Models vary a
                         little from run to run, so a large suite may want 90.
   --fail-on <level>     fail (default): exit 1 below --pass-rate. never: report only.
   Needs ANTHROPIC_API_KEY and the Anthropic SDK, which is installed only for eval:
     npx -p mcp-master-tester -p @anthropic-ai/sdk mcp-master-tester eval -- node dist/index.js
+  OpenAI models need OPENAI_API_KEY and the openai package (OPENAI_BASE_URL for a compatible API):
+    npx -p mcp-master-tester -p openai mcp-master-tester eval --model openai:<model> -- node dist/index.js
+
+spec options (sends no tools/call; a few requests are wrong on purpose, to see that the server rejects them):
+  --fail-on <level>     Exit 1 on: error (default, a MUST the server breaks), warn (a SHOULD), info,
+                        or never
+  --show-info           Also list info findings in text output
+
+record (stdio only; nothing else changes for the client or the server):
+  --out <file>          Where to save the session (default: a new file in
+                        ~/.mcp-master-tester/recordings)
+  In a client's config, put "npx -y mcp-master-tester record --" in front of the server's command.
+  The file holds what the client and server exchanged, real data included. It is readable by you
+  only and never sent anywhere; delete it when you're done.
+
+stats options:
+  --format <format>     text (default) or json
+  Open the same file in the web UI's Stats tab for the same view.
+
+registry options (no server needed; reads server.json, or the published entry with --name):
+  --name <name>         Check the entry published in the official MCP Registry, such as
+                        io.github.you/your-server, instead of a local file
+  --start               Also start each npm or PyPI package, and connect to each remote, the way the
+                        entry says, and list the tools. This runs the package: only for your own
+                        servers, or ones you trust. Pass keys it needs with --env or --header.
+  --fail-on <level>     Exit 1 on: error (default), warn, info, or never
+  --show-info           Also list info findings in text output
+  --timeout <ms>        For --start: give up on one server after this long (default 120000, since
+                        the first run downloads the package)
 
 Exit codes: 0 passed, 1 findings or failures at or above --fail-on, 2 usage or connection error.
 
@@ -102,6 +159,11 @@ Examples:
   npx mcp-master-tester snapshot -- node dist/index.js
   npx mcp-master-tester diff -- node dist/index.js
   npx -p mcp-master-tester -p @anthropic-ai/sdk mcp-master-tester eval -- node dist/index.js
+  npx mcp-master-tester registry server.json --start
+  npx mcp-master-tester registry --name io.github.you/your-server
+  npx mcp-master-tester spec --url http://localhost:3000/mcp
+  npx -y mcp-master-tester record -- node dist/index.js      (as the command in a client's config)
+  npx mcp-master-tester stats ~/.mcp-master-tester/recordings/2026-12-05-140212-node-index.jsonl
 `;
 
 class UsageError extends Error {}
@@ -118,11 +180,12 @@ const COMMON_OPTIONS = {
   sse: { type: 'boolean', default: false },
   header: { type: 'string', multiple: true, default: [] },
   timeout: { type: 'string', default: '30000' },
+  protocol: { type: 'string', default: 'auto' },
   help: { type: 'boolean', short: 'h', default: false },
 };
 
 // Parses what lint and smoke share: where the server is, the output format and the --fail-on level.
-function parseCommandArgs(argv, { options, failLevels }) {
+function parseCommandArgs(argv, { options, failLevels, formats = ['text', 'json', 'github'] }) {
   const dash = argv.indexOf('--');
   const own = dash === -1 ? argv : argv.slice(0, dash);
   const command = dash === -1 ? [] : argv.slice(dash + 1);
@@ -139,12 +202,13 @@ function parseCommandArgs(argv, { options, failLevels }) {
   if (values.help) return { help: true };
   if (positionals.length) throw new UsageError(`Unexpected argument "${positionals[0]}". Put the server command after "--".`);
   if (!failLevels.includes(values['fail-on'])) throw new UsageError(`--fail-on must be ${failLevels.slice(0, -1).join(', ')} or ${failLevels.at(-1)} (got "${values['fail-on']}")`);
-  if (!['text', 'json', 'github'].includes(values.format)) throw new UsageError(`--format must be text, json or github (got "${values.format}")`);
+  if (!formats.includes(values.format)) throw new UsageError(`--format must be ${formats.slice(0, -1).join(', ')} or ${formats.at(-1)} (got "${values.format}")`);
   const timeout = Number(values.timeout);
   if (!Number.isFinite(timeout) || timeout <= 0) throw new UsageError(`--timeout must be a positive number of milliseconds (got "${values.timeout}")`);
   if (values.url && command.length) throw new UsageError('Give either --url or a command after "--", not both.');
   if (!values.url && !command.length) throw new UsageError('No server given: put its command after "--", or use --url.');
   if (values.sse && !values.url) throw new UsageError('--sse needs --url.');
+  try { versionNegotiation(values.protocol); } catch (err) { throw new UsageError(err.message); }
 
   const kv = (list, sep, flag) => Object.fromEntries(list.map((item) => {
     const i = item.indexOf(sep);
@@ -154,6 +218,7 @@ function parseCommandArgs(argv, { options, failLevels }) {
   const config = values.url
     ? { transport: values.sse ? 'sse' : 'http', url: values.url, headers: kv(values.header, ':', '--header') }
     : { transport: 'stdio', command: command[0], args: command.slice(1), env: kv(values.env, '=', '--env'), cwd: values.cwd };
+  config.protocol = values.protocol;
   return { values, config, failOn: values['fail-on'], format: values.format, timeout };
 }
 
@@ -184,18 +249,19 @@ function withTimeout(promise, ms, what) {
 // Connects, lists every tool, hands the open connection to `use`, and always closes it afterwards.
 async function withServer(config, timeout, use) {
   const stderrTail = [];
-  const client = new Client({ name: 'mcp-master-tester', version: VERSION }, { capabilities: {} });
+  const client = new Client({ name: 'mcp-master-tester', version: VERSION }, {
+    capabilities: {},
+    ...protocolOptions(config.protocol, timeout),
+    // Test what the server sends now: never a list cached from a 2026-07-28 server's ttlMs.
+    defaultCacheTtlMs: 0,
+  });
   try {
     const transport = buildTransport(config, stderrTail);
     await withTimeout(client.connect(transport), timeout, 'Connecting');
-    const tools = [];
-    let cursor;
-    do {
-      const page = await withTimeout(client.listTools(cursor ? { cursor } : undefined), timeout, 'tools/list');
-      tools.push(...(page.tools ?? []));
-      cursor = page.nextCursor;
-    } while (cursor);
-    return await use({ client, tools, server: client.getServerVersion() ?? {}, hasTools: !!client.getServerCapabilities()?.tools });
+    // Without a cursor, listTools fetches every page and returns them together.
+    const { tools = [] } = await withTimeout(client.listTools(undefined, { cacheMode: 'bypass' }), timeout, 'tools/list');
+    const server = { ...client.getServerVersion(), protocolVersion: client.getNegotiatedProtocolVersion() ?? null };
+    return await use({ client, tools, server, hasTools: !!client.getServerCapabilities()?.tools });
   } catch (err) {
     throw Object.assign(err, { stderr: stderrTail.join('').trim() });
   } finally {
@@ -217,6 +283,11 @@ async function runCommand(name, argv, spec, work) {
     }
     if (err instanceof FatalError) { console.error(`mcp-master-tester ${name}: ${err.message}`); return 2; }
     const cause = err.cause?.code ?? err.cause?.message; // e.g. "fetch failed" → ECONNREFUSED
+    const pinned = opts?.config?.protocol && opts.config.protocol !== 'auto' ? opts.config.protocol : null;
+    if (pinned && /version negotiation|protocol version/i.test(err.message)) {
+      console.error(`mcp-master-tester ${name}: the server doesn't support protocol version ${pinned}, which --protocol asks for. Leave --protocol out to connect with the newest version both sides support. (${err.message})`);
+      return 2;
+    }
     console.error(`mcp-master-tester ${name}: could not list the server's tools: ${err.message}${cause ? ` (${cause})` : ''}`);
     if (err.stderr) console.error(`\nServer stderr (last lines):\n${err.stderr.split('\n').slice(-20).join('\n')}`);
     return 2;
@@ -227,10 +298,21 @@ async function runCommand(name, argv, spec, work) {
 
 const useColor = process.stdout.isTTY && !process.env.NO_COLOR;
 const paint = (code, s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : s);
+
+// Much of what is printed comes from the server: tool names, its messages, its stderr. Keep the colour
+// codes paint() adds and drop every other control character, so a server can't clear the screen,
+// rewrite a line (\r), set the window title or hide text in your terminal or CI log. JSON output has
+// none to drop: JSON.stringify escapes them. record passes the protocol through on stdout directly.
+const OUR_COLOURS = /^\x1b\[(?:0|1|2|31|32|33|31;1|32;1)m$/;
+const printable = (s) => s.replace(/\x1b\[[0-9;]{0,8}m|[\x00-\x08\x0B-\x1F\x7F-\x9F]/g, (m) => (OUR_COLOURS.test(m) ? m : ''));
+for (const method of ['log', 'error']) {
+  const write = console[method].bind(console);
+  console[method] = (...args) => write(...args.map((a) => (typeof a === 'string' ? printable(a) : a)));
+}
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const header = (what, server, tools, config) =>
-  `${paint('1', `mcp-master-tester ${what}`)} · ${server.name ?? 'server'}${server.version ? ` v${server.version}` : ''} · ${plural(tools, 'tool')} · ${transportLabel(config)}\n`;
-const serverJson = (server) => ({ name: server.name ?? null, version: server.version ?? null });
+  `${paint('1', `mcp-master-tester ${what}`)} · ${server.name ?? 'server'}${server.version ? ` v${server.version}` : ''} · ${plural(tools, 'tool')} · ${transportLabel(config)}${server.protocolVersion ? ` · protocol ${server.protocolVersion}` : ''}\n`;
+const serverJson = (server) => ({ name: server.name ?? null, version: server.version ?? null, protocolVersion: server.protocolVersion ?? null });
 
 // GitHub Actions workflow commands: findings show up as annotations on the run.
 const ghEscape = (s) => String(s).replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A');
@@ -260,11 +342,13 @@ async function loadO200k() {
 
 const runLint = (argv) => runCommand('lint', argv, {
   failLevels: ['error', 'warn', 'info', 'never'],
+  formats: ['text', 'json', 'github', 'prompt'],
   options: {
     'show-info': { type: 'boolean', default: false },
     'max-tokens': { type: 'string' },
     'max-tool-tokens': { type: 'string' },
     tokenizer: { type: 'string', default: 'estimate' },
+    'time-sensitive': { type: 'string', multiple: true, default: [] },
   },
 }, async ({ values, config, failOn, format, timeout }) => {
   if (!TOKENIZERS.includes(values.tokenizer)) throw new UsageError(`--tokenizer must be one of ${TOKENIZERS.join(', ')} (got "${values.tokenizer}")`);
@@ -277,7 +361,8 @@ const runLint = (argv) => runCommand('lint', argv, {
   }
   const tokenizer = values.tokenizer === 'o200k' ? await loadO200k() : undefined;
   const { tools, server, hasTools } = await withServer(config, timeout, (s) => s);
-  const findings = lintTools(tools, {}, { ...budget, tokenizer });
+  const timeSensitive = [...new Set(values['time-sensitive'].flatMap((v) => v.split(',')).map((v) => v.trim()).filter(Boolean))];
+  const findings = lintTools(tools, {}, { ...budget, tokenizer, timeSensitive });
   const size = toolListSize(tools, tokenizer);
   const lines = sizeLines(size);
   const counts = { error: 0, warn: 0, info: 0 };
@@ -287,7 +372,17 @@ const runLint = (argv) => runCommand('lint', argv, {
 
   if (format === 'json') {
     console.log(JSON.stringify({ server: serverJson(server), transport: config.transport, tools: tools.length, counts, failOn, passed: !failed,
-      size, ...(Object.keys(budget).length ? { budget } : {}), findings }, null, 2));
+      size, ...(Object.keys(budget).length ? { budget } : {}), ...(timeSensitive.length ? { timeSensitive } : {}), findings }, null, 2));
+  } else if (format === 'prompt') {
+    // The options that change the findings go into the command that checks again; --fail-on doesn't.
+    const flags = [];
+    if (values['show-info']) flags.push('--show-info');
+    for (const flag of ['max-tokens', 'max-tool-tokens']) if (values[flag] !== undefined) flags.push(`--${flag}`, values[flag]);
+    if (values.tokenizer !== 'estimate') flags.push('--tokenizer', values.tokenizer);
+    if (timeSensitive.length) flags.push('--time-sensitive', timeSensitive.join(','));
+    if (config.protocol !== 'auto') flags.push('--protocol', config.protocol);
+    const secrets = Object.keys(config.headers ?? {}).length + Object.keys(config.env ?? {}).length > 0;
+    process.stdout.write(fixPrompt(findings, { tools, serverInfo: server, showInfo: values['show-info'], recheck: recheckCommand(config, flags), headersLeftOut: secrets }));
   } else if (format === 'github') {
     const kind = { error: 'error', warn: 'warning', info: 'notice' };
     for (const f of findings) console.log(ghAnnotation(kind[f.sev], `MCP lint: ${f.target}`, f.msg));
@@ -363,7 +458,10 @@ const runSmokeCommand = (argv) => runCommand('smoke', argv, {
     const call = async (name, args) => {
       const started = performance.now();
       try {
-        const result = await client.callTool({ name, arguments: args }, undefined, { timeout });
+        // With the definition, the SDK checks structuredContent against the outputSchema, and on a
+        // 2026-07-28 server sends the header any parameter marked x-mcp-header asks for.
+        const toolDefinition = tools.find((t) => t.name === name);
+        const result = await client.callTool({ name, arguments: args }, { timeout, toolDefinition });
         return { ok: true, result, ms: performance.now() - started };
       } catch (err) {
         return { ok: false, error: err.message, code: err.code ?? null, ms: performance.now() - started };
@@ -445,7 +543,12 @@ const runSnapshot = (argv) => runCommand('snapshot', argv, {
   if (before === text) {
     console.log(`${file} is up to date: ${plural(tools.length, 'tool')} from ${server.name ?? 'the server'}.`);
   } else {
-    writeFileSync(file, text);
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, text);
+    } catch (err) {
+      throw new FatalError(`could not write ${file}: ${err.message}`);
+    }
     console.log(`${before === null ? 'Wrote' : 'Updated'} ${file}: ${plural(tools.length, 'tool')} from ${server.name ?? 'the server'}. Commit it, and run "mcp-master-tester diff" in CI.`);
   }
   return 0;
@@ -498,7 +601,7 @@ const SDK_INSTALL = 'eval needs the Anthropic SDK, which is not installed with M
   + '  npx -p mcp-master-tester -p @anthropic-ai/sdk mcp-master-tester eval ...\n'
   + 'or add it to your project: npm install --save-dev @anthropic-ai/sdk';
 
-// The SDK is an optional peer dependency: only eval needs it, so everything else stays at two dependencies.
+// The SDK is an optional peer dependency: only eval needs it, so everything else stays at one dependency.
 async function loadAnthropic() {
   try {
     return (await import('@anthropic-ai/sdk')).default;
@@ -517,13 +620,40 @@ async function pool(items, limit, work) {
   return out;
 }
 
+const OPENAI_INSTALL = 'eval with an OpenAI model needs the openai package, which is not installed with MCP Master Tester. Run it with\n'
+  + '  npx -p mcp-master-tester -p openai mcp-master-tester eval --model openai:<model> ...\n'
+  + 'or add it to your project: npm install --save-dev openai';
+
+// openai is an optional peer dependency too: only eval with an "openai:" model needs it.
+async function loadOpenAI() {
+  try {
+    return (await import('openai')).default;
+  } catch (err) {
+    if (err.code === 'ERR_MODULE_NOT_FOUND' && /'openai'|openai/.test(err.message)) throw new FatalError(OPENAI_INSTALL);
+    throw err;
+  }
+}
+
+// Turns an API error into a result for one case, or a fatal message that stops the whole eval (a bad key
+// or model fails every case the same way, so it's said once).
+function apiFailure(SDK, err, { name, keyVar, model, file }) {
+  if (err instanceof SDK.AuthenticationError || err instanceof SDK.PermissionDeniedError) return { fatal: `the ${name} API refused the key (${err.status}). Set ${keyVar} to a valid key.` };
+  if (err instanceof SDK.NotFoundError) return { fatal: `model "${model}" was not found (404). Check --model or "model" in ${file}.` };
+  if (err instanceof SDK.BadRequestError) return { msg: `the API rejected the request: ${err.message}` };
+  if (err instanceof SDK.APIConnectionError) return { msg: `could not reach the ${name} API: ${err.message}` };
+  if (err instanceof SDK.APIError) return { msg: `${name} API error${err.status ? ` ${err.status}` : ''}: ${err.message}` };
+  const hint = process.env[keyVar] ? '' : ` Set ${keyVar} to an ${name} API key.`;
+  return { fatal: `could not call the ${name} API: ${String(err.message).replace(/\.?$/, '.')}${hint}` };
+}
+
 const runEval = (argv) => runCommand('eval', argv, {
   failLevels: ['fail', 'never'],
   options: {
     cases: { type: 'string', default: DEFAULT_CASES },
-    model: { type: 'string' },
+    model: { type: 'string', multiple: true, default: [] },
     effort: { type: 'string' },
     'pass-rate': { type: 'string', default: '100' },
+    with: { type: 'string', multiple: true, default: [] },
   },
 }, async ({ values, config, failOn, format, timeout }) => {
   const file = values.cases;
@@ -533,99 +663,558 @@ const runEval = (argv) => runCommand('eval', argv, {
   const required = Number(values['pass-rate']);
   if (!Number.isFinite(required) || required < 0 || required > 100) throw new UsageError(`--pass-rate must be a percentage from 0 to 100 (got "${values['pass-rate']}")`);
   if (values.effort !== undefined && !EFFORTS.includes(values.effort)) throw new UsageError(`--effort must be ${EFFORTS.join(', ')} (got "${values.effort}")`);
-  const model = values.model ?? suite.model ?? DEFAULT_MODEL;
-  const Anthropic = await loadAnthropic();
-  const anthropic = new Anthropic();
+  let models;
+  try {
+    const given = values.model.flatMap((m) => m.split(',')).map((m) => m.trim()).filter(Boolean);
+    models = [...new Map((given.length ? given : [suite.model ?? DEFAULT_MODEL]).map((m) => parseModel(m)).map((m) => [m.label, m])).values()];
+  } catch (err) { throw new UsageError(`--model: ${err.message}`); }
+  // Other servers' tools, from their lockfiles, added as distractors.
+  const extra = [];
+  for (const lockFile of values.with) {
+    if (!existsSync(lockFile)) throw new UsageError(`--with: no lockfile at ${lockFile}. Make one with: mcp-master-tester snapshot --out ${lockFile} -- <the other server>`);
+    let lock;
+    try { lock = parseLockfile(readFileSync(lockFile, 'utf8')); } catch (err) { throw new UsageError(`--with ${lockFile}: ${err.message}`); }
+    extra.push(...lockfileTools(lock, lockFile.split(/[\\/]/).pop()));
+  }
+  const clients = {};
+  if (models.some((m) => m.provider === 'anthropic')) { const Anthropic = await loadAnthropic(); clients.anthropic = { SDK: Anthropic, client: new Anthropic() }; }
+  if (models.some((m) => m.provider === 'openai')) {
+    const OpenAI = await loadOpenAI();
+    let client;
+    try { client = new OpenAI(); } catch (err) { throw new FatalError(`could not set up the OpenAI client: ${err.message}`); }
+    clients.openai = { SDK: OpenAI, client };
+  }
   const { cases } = suite;
 
   return withServer(config, timeout, async ({ tools, server }) => {
     const unknown = unknownTools(cases, tools);
     if (unknown.length) throw new UsageError(`${file}: the server has no tool named ${unknown.map((n) => `"${n}"`).join(', ')}. It has: ${tools.map((t) => t.name).join(', ') || 'no tools'}.`);
     if (!tools.length) throw new UsageError('The server lists no tools, so there is nothing to choose from.');
-    const api = toApiTools(tools);
-    const tokens = { input: 0, output: 0 };
+    // Each run is one model with one tool list: the server's own, and with --with, also the server's
+    // plus the other servers', so the report shows what the extra tools cost.
+    const toolsets = [{ extra: 0, api: toApiTools(tools) }];
+    if (extra.length) toolsets.push({ extra: extra.length, api: toApiTools([...tools, ...extra]) });
+    const runs = models.flatMap((m) => toolsets.map((ts) => ({
+      ...m, extra: ts.extra, api: ts.api,
+      name: `${m.label}${ts.extra ? ` + ${plural(ts.extra, 'tool')} from ${values.with.join(', ')}` : ''}`,
+      tokens: { input: 0, output: 0 },
+    })));
     let fatal = null;
 
-    // One request per case. Only the request is sent: no tool runs, on the server or anywhere else.
-    const ask = async (c) => {
+    // One request per case and run. Only the request is sent: no tool runs, on the server or anywhere else.
+    const ask = async ({ run, c }) => {
       if (fatal) return { status: 'error', chose: null, args: null, msg: 'not run' };
+      const { SDK, client } = clients[run.provider];
       try {
-        const response = await anthropic.messages.create({
-          model,
+        if (run.provider === 'openai') {
+          const response = await client.chat.completions.create({
+            model: run.model,
+            messages: [{ role: 'system', content: EVAL_SYSTEM }, { role: 'user', content: c.prompt }],
+            tools: toOpenAITools(run.api.tools),
+            tool_choice: 'auto',
+            parallel_tool_calls: false,
+          });
+          run.tokens.input += response.usage?.prompt_tokens ?? 0;
+          run.tokens.output += response.usage?.completion_tokens ?? 0;
+          return judgeCase(c, fromOpenAI(response), run.api.fromApi);
+        }
+        const response = await client.messages.create({
+          model: run.model,
           max_tokens: 16000,
           system: EVAL_SYSTEM,
-          tools: api.tools,
+          tools: run.api.tools,
           // "auto": the model may also answer without a tool, which is what null cases test.
           tool_choice: { type: 'auto', disable_parallel_tool_use: true },
           messages: [{ role: 'user', content: c.prompt }],
           ...(values.effort ? { output_config: { effort: values.effort } } : {}),
         });
-        tokens.input += response.usage?.input_tokens ?? 0;
-        tokens.output += response.usage?.output_tokens ?? 0;
-        return judgeCase(c, response, api.fromApi);
+        run.tokens.input += response.usage?.input_tokens ?? 0;
+        run.tokens.output += response.usage?.output_tokens ?? 0;
+        return judgeCase(c, response, run.api.fromApi);
       } catch (err) {
-        // A bad key or model fails every case the same way, so stop and say it once.
-        if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
-          fatal = `the Anthropic API refused the key (${err.status}). Set ANTHROPIC_API_KEY to a valid key.`;
-        } else if (err instanceof Anthropic.NotFoundError) {
-          fatal = `model "${model}" was not found (404). Check --model or "model" in ${file}.`;
-        } else if (err instanceof Anthropic.BadRequestError) {
-          return { status: 'error', chose: null, args: null, msg: `the API rejected the request: ${err.message}` };
-        } else if (err instanceof Anthropic.APIConnectionError) {
-          return { status: 'error', chose: null, args: null, msg: `could not reach the Anthropic API: ${err.message}` };
-        } else if (err instanceof Anthropic.APIError) {
-          return { status: 'error', chose: null, args: null, msg: `Anthropic API error${err.status ? ` ${err.status}` : ''}: ${err.message}` };
-        } else {
-          // Not an API answer: usually no credentials at all, which fails every case the same way.
-          const hint = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN ? '' : ' Set ANTHROPIC_API_KEY to an Anthropic API key.';
-          fatal = `could not call the Anthropic API: ${err.message.replace(/\.?$/, ".")}${hint}`;
-        }
-        return { status: 'error', chose: null, args: null, msg: fatal };
+        const f = run.provider === 'openai'
+          ? apiFailure(SDK, err, { name: 'OpenAI', keyVar: 'OPENAI_API_KEY', model: run.model, file })
+          : apiFailure(SDK, err, { name: 'Anthropic', keyVar: 'ANTHROPIC_API_KEY', model: run.model, file });
+        if (f.fatal) fatal = f.fatal;
+        return { status: 'error', chose: null, args: null, msg: f.fatal ?? f.msg };
       }
     };
 
+    const multi = runs.length > 1;
     if (format === 'text') {
       console.log(header('eval', server, tools.length, config));
-      console.log(`Model: ${model}${values.effort ? ` (effort ${values.effort})` : ''} · ${plural(cases.length, 'case')} from ${file}\n`);
+      console.log(`Model${models.length > 1 ? 's' : ''}: ${models.map((m) => m.label).join(', ')}${values.effort ? ` (effort ${values.effort})` : ''} · ${plural(cases.length, 'case')} from ${file}${multi ? ` · ${plural(runs.length * cases.length, 'request')}` : ''}\n`);
     }
-    const results = await pool(cases, 4, ask);
+    const jobs = runs.flatMap((run) => cases.map((c) => ({ run, c })));
+    const flat = await pool(jobs, 4, ask);
     if (fatal) throw new FatalError(fatal);
-
-    const counts = countEval(results);
-    const rate = passRate(counts);
-    const failed = failOn !== 'never' && rate < required;
-    const mixed = mixUps(cases, results);
+    runs.forEach((run, r) => {
+      run.results = flat.slice(r * cases.length, (r + 1) * cases.length);
+      run.counts = countEval(run.results);
+      run.rate = passRate(run.counts);
+      run.mixed = mixUps(cases, run.results);
+      run.failed = run.rate < required;
+    });
+    const failed = failOn !== 'never' && runs.some((run) => run.failed);
+    const diffs = multi ? differences(runs) : [];
+    const resultJson = (run) => run.results.map((r, i) => ({ name: cases[i].name, prompt: cases[i].prompt, expect: cases[i].expect, status: r.status, chose: r.chose, args: r.args, msg: r.msg }));
 
     if (format === 'json') {
-      console.log(JSON.stringify({
-        server: serverJson(server), transport: config.transport, model, effort: values.effort ?? null, casesFile: file,
-        tools: tools.length, counts, passRate: rate, required, failOn, passed: !failed, tokens, mixUps: mixed,
-        results: results.map((r, i) => ({ name: cases[i].name, prompt: cases[i].prompt, expect: cases[i].expect, status: r.status, chose: r.chose, args: r.args, msg: r.msg })),
-      }, null, 2));
+      const base = { server: serverJson(server), transport: config.transport, effort: values.effort ?? null, casesFile: file, tools: tools.length, required, failOn, passed: !failed };
+      if (!multi) {
+        const run = runs[0];
+        console.log(JSON.stringify({ ...base, model: run.label, counts: run.counts, passRate: run.rate, tokens: run.tokens, mixUps: run.mixed, results: resultJson(run) }, null, 2));
+      } else {
+        console.log(JSON.stringify({ ...base, with: values.with,
+          runs: runs.map((run) => ({ model: run.label, provider: run.provider, extraTools: run.extra, counts: run.counts, passRate: run.rate, passed: !run.failed, tokens: run.tokens, mixUps: run.mixed, results: resultJson(run) })),
+          differences: diffs.map((d) => ({ prompt: cases[d.i].prompt, expect: cases[d.i].expect, results: d.results.map((r, k) => ({ run: runs[k].name, ...r })) })),
+        }, null, 2));
+      }
     } else if (format === 'github') {
-      results.forEach((r, i) => {
-        if (r.status !== 'pass') console.log(ghAnnotation('error', `MCP eval: ${caseLabel(cases[i])}`, `"${shortText(cases[i].prompt)}": ${r.msg}`));
-      });
-      for (const m of mixed) console.log(ghAnnotation('warning', 'MCP eval: mixed up', `${m.pair} (${plural(m.n, 'case')})`));
-      console.log(`MCP eval: ${evalSummary(counts, rate)}; needs ${required}%. Model: ${model}. Failing on: ${failOn}.`);
+      for (const run of runs) {
+        const prefix = multi ? `${run.name}: ` : '';
+        run.results.forEach((r, i) => {
+          if (r.status !== 'pass') console.log(ghAnnotation('error', `MCP eval: ${prefix}${caseLabel(cases[i])}`, `"${shortText(cases[i].prompt)}": ${r.msg}`));
+        });
+        for (const m of run.mixed) console.log(ghAnnotation('warning', `MCP eval: ${prefix}mixed up`, `${m.pair} (${plural(m.n, 'case')})`));
+      }
+      for (const run of runs) console.log(`MCP eval: ${evalSummary(run.counts, run.rate)}; needs ${required}%. Model: ${run.name}.${multi ? '' : ` Failing on: ${failOn}.`}`);
+      if (multi) console.log(`MCP eval: ${diffs.length ? `${plural(diffs.length, 'case')} differ between runs.` : 'every run gave the same results.'} Failing on: ${failOn}.`);
     } else {
       const width = Math.min(30, Math.max(0, ...cases.map((c) => caseLabel(c).length)));
-      results.forEach((r, i) => {
-        const c = cases[i];
-        console.log(`  ${EVAL_LABEL[r.status]}  ${caseLabel(c).padEnd(width)}  ${shortText(c.prompt, 60)}`);
-        if (r.status !== 'pass') console.log(`         ${' '.repeat(width)}  ${paint('2', '→')} ${r.msg}`);
-      });
-      console.log(`\n${failed ? paint('31;1', '✖ failed') : paint('32;1', '✔ passed')}: ${evalSummary(counts, rate)}; needs ${required}%. Failing on: ${failOn}.`);
-      if (mixed.length) console.log(`Mixed up: ${mixed.map((m) => `${m.pair}${m.n > 1 ? ` (${m.n})` : ''}`).join(', ')}. Clearer descriptions usually fix this.`);
-      console.log(paint('2', `Tokens: ${tokens.input.toLocaleString('en-US')} in, ${tokens.output.toLocaleString('en-US')} out.`));
+      for (const run of runs) {
+        if (multi) console.log(paint('1', `${run.name}`));
+        run.results.forEach((r, i) => {
+          const c = cases[i];
+          console.log(`  ${EVAL_LABEL[r.status]}  ${caseLabel(c).padEnd(width)}  ${shortText(c.prompt, 60)}`);
+          if (r.status !== 'pass') console.log(`         ${' '.repeat(width)}  ${paint('2', '→')} ${r.msg}`);
+        });
+        if (multi) {
+          console.log(`  ${evalSummary(run.counts, run.rate)}.${run.mixed.length ? ` Mixed up: ${run.mixed.map((m) => `${m.pair}${m.n > 1 ? ` (${m.n})` : ''}`).join(', ')}.` : ''}`);
+          console.log(paint('2', `  Tokens: ${run.tokens.input.toLocaleString('en-US')} in, ${run.tokens.output.toLocaleString('en-US')} out.\n`));
+        }
+      }
+      if (!multi) {
+        const run = runs[0];
+        console.log(`\n${failed ? paint('31;1', '✖ failed') : paint('32;1', '✔ passed')}: ${evalSummary(run.counts, run.rate)}; needs ${required}%. Failing on: ${failOn}.`);
+        if (run.mixed.length) console.log(`Mixed up: ${run.mixed.map((m) => `${m.pair}${m.n > 1 ? ` (${m.n})` : ''}`).join(', ')}. Clearer descriptions usually fix this.`);
+        console.log(paint('2', `Tokens: ${run.tokens.input.toLocaleString('en-US')} in, ${run.tokens.output.toLocaleString('en-US')} out.`));
+      } else {
+        console.log('Compared:');
+        const w = Math.max(...runs.map((run) => run.name.length));
+        for (const run of runs) console.log(`  ${run.name.padEnd(w)}  ${run.counts.pass} of ${cases.length} passed (${run.rate}%)`);
+        if (diffs.length) {
+          console.log(`\nDifferent results on ${plural(diffs.length, 'case')}:`);
+          for (const d of diffs) {
+            console.log(`  ${caseLabel(cases[d.i]).padEnd(width)}  ${shortText(cases[d.i].prompt, 60)}`);
+            d.results.forEach((r, k) => console.log(`  ${' '.repeat(width)}    ${runs[k].name}: ${r.status === 'pass' ? 'pass' : r.chose ? `called "${r.chose}"` : r.status === 'error' ? 'error' : 'no tool'}`));
+          }
+        } else {
+          console.log('\nEvery run gave the same results.');
+        }
+        const below = runs.filter((run) => run.failed).map((run) => run.name);
+        console.log(`\n${failed ? paint('31;1', '✖ failed') : paint('32;1', '✔ passed')}: ${below.length ? `below ${required}%: ${below.join('; ')}` : `every run reached ${required}%`}. Failing on: ${failOn}.`);
+      }
     }
     return failed ? 1 : 0;
   });
 });
 
+// ---------- registry ----------
+
+// Reads the server.json to check: a local file, or the published entry from the official registry.
+async function loadServerJson(values, file) {
+  if (values.name) {
+    const url = `${REGISTRY_API}/${encodeURIComponent(values.name)}/versions/latest`;
+    let res;
+    try {
+      res = await fetch(url, { headers: { 'user-agent': `mcp-master-tester/${VERSION}` } });
+    } catch (err) {
+      throw new FatalError(`could not reach the MCP Registry: ${err.cause?.code ?? err.message}`);
+    }
+    if (res.status === 404) throw new FatalError(`no server named "${values.name}" in the official MCP Registry`);
+    if (!res.ok) throw new FatalError(`the MCP Registry answered HTTP ${res.status}`);
+    const body = await res.json().catch(() => null);
+    return { doc: body?.server ?? body, source: 'the official registry' };
+  }
+  if (!existsSync(file)) throw new FatalError(`${file} not found. Give the path to your server.json, or check a published entry with --name.`);
+  let doc;
+  try { doc = JSON.parse(readFileSync(file, 'utf8')); } catch (err) { throw new FatalError(`${file} is not valid JSON: ${err.message}`); }
+  // The registry API wraps each entry as { server, _meta }; accept a saved copy of one too.
+  if (doc && typeof doc === 'object' && doc.server && !doc.name) doc = doc.server;
+  return { doc, source: file };
+}
+
+async function runRegistry(argv) {
+  const name = 'registry';
+  let values, positionals;
+  try {
+    ({ values, positionals } = parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        format: { type: 'string', default: 'text' },
+        'fail-on': { type: 'string', default: 'error' },
+        'show-info': { type: 'boolean', default: false },
+        name: { type: 'string' },
+        start: { type: 'boolean', default: false },
+        env: { type: 'string', multiple: true, default: [] },
+        header: { type: 'string', multiple: true, default: [] },
+        timeout: { type: 'string', default: '120000' },
+        help: { type: 'boolean', short: 'h', default: false },
+      },
+    }));
+    if (values.help) { console.log(HELP); return 0; }
+    if (positionals.length > 1) throw new UsageError(`Give one server.json (got ${positionals.length} files).`);
+    if (values.name && positionals.length) throw new UsageError('Give either a file or --name, not both.');
+    if (!['error', 'warn', 'info', 'never'].includes(values['fail-on'])) throw new UsageError(`--fail-on must be error, warn, info or never (got "${values['fail-on']}")`);
+    if (!['text', 'json', 'github'].includes(values.format)) throw new UsageError(`--format must be text, json or github (got "${values.format}")`);
+    if (!(Number(values.timeout) > 0)) throw new UsageError(`--timeout must be a positive number of milliseconds (got "${values.timeout}")`);
+  } catch (err) {
+    if (!(err instanceof UsageError) && !(err instanceof TypeError)) throw err;
+    console.error(`mcp-master-tester ${name}: ${err.message}\nRun "mcp-master-tester ${name} --help" for usage.`);
+    return 2;
+  }
+  const pairs = (list, sep, flag) => Object.fromEntries(list.map((item) => {
+    const i = item.indexOf(sep);
+    if (i <= 0) throw new UsageError(`${flag} expects ${flag === '--env' ? 'KEY=VALUE' : '"Name: value"'} (got "${item}")`);
+    return [item.slice(0, i).trim(), item.slice(i + 1).trim()];
+  }));
+  let userEnv, userHeaders;
+  try {
+    userEnv = pairs(values.env, '=', '--env');
+    userHeaders = pairs(values.header, ':', '--header');
+  } catch (err) {
+    console.error(`mcp-master-tester ${name}: ${err.message}`);
+    return 2;
+  }
+
+  let loaded;
+  try {
+    loaded = await loadServerJson(values, positionals[0] ?? 'server.json');
+  } catch (err) {
+    if (err instanceof FatalError) { console.error(`mcp-master-tester ${name}: ${err.message}`); return 2; }
+    throw err;
+  }
+  const { doc, source } = loaded;
+  const { findings, runs } = checkServerJson(doc);
+
+  // --start: run each entry the way a client would, and list its tools.
+  const starts = [];
+  if (values.start) {
+    for (const r of runs) {
+      if (r.problem || r.blocked) { starts.push({ target: r.target, started: false, skipped: r.problem ?? r.blocked }); continue; }
+      const config = r.kind === 'package'
+        ? { transport: 'stdio', command: r.command[0], args: r.command.slice(1), env: { ...r.env, ...userEnv } }
+        : { transport: r.transport === 'sse' ? 'sse' : 'http', url: r.url, headers: { ...r.headers, ...userHeaders } };
+      const t0 = Date.now();
+      try {
+        const tools = await withServer(config, Number(values.timeout), ({ tools: list }) => list.length);
+        starts.push({ target: r.target, started: true, tools, ms: Date.now() - t0 });
+      } catch (err) {
+        const missing = (r.needs ?? []).filter((n) => !(n in userEnv) && !(n in userHeaders));
+        const hint = missing.length ? ` It may need ${missing.join(', ')}: pass ${r.kind === 'package' ? '--env NAME=value' : '--header "Name: value"'}.` : '';
+        const why = String(err.message ?? err).split('\n')[0].slice(0, 200);
+        starts.push({ target: r.target, started: false, error: why });
+        findings.push({ sev: 'error', target: r.target, msg: `didn't list its tools when started as the entry says (${why}).${hint}` });
+      }
+    }
+  }
+
+  const counts = { error: 0, warn: 0, info: 0 };
+  for (const f of findings) counts[f.sev]++;
+  const failOn = values['fail-on'];
+  const worst = failOn === 'never' ? -1 : SEVERITIES.indexOf(failOn);
+  const failed = findings.some((f) => SEVERITIES.indexOf(f.sev) <= worst);
+  const label = (r) => (r.problem ? `(can't be run as is: ${r.problem})` : r.command ? shellLine(r.command) : r.url);
+  const needsNote = (r) => (r.needs?.length ? `  (needs ${r.needs.join(', ')})` : '');
+
+  if (values.format === 'json') {
+    console.log(JSON.stringify({ source, name: doc?.name ?? null, version: doc?.version ?? null, counts, failOn, passed: !failed,
+      runs, ...(values.start ? { starts } : {}), findings }, null, 2));
+  } else if (values.format === 'github') {
+    const kind = { error: 'error', warn: 'warning', info: 'notice' };
+    for (const f of findings) console.log(ghAnnotation(kind[f.sev], `MCP registry: ${f.target}`, f.msg));
+    for (const r of runs) console.log(`MCP registry: ${r.target}: ${label(r)}${needsNote(r)}`);
+    console.log(`MCP registry: ${lintSummary(counts)}. Failing on: ${failOn}.`);
+  } else {
+    console.log(`${paint('1', 'mcp-master-tester registry')} · ${doc?.name ?? 'server.json'}${doc?.version ? ` v${doc.version}` : ''} · from ${source}\n`);
+    const shown = findings.filter((f) => values['show-info'] || f.sev !== 'info');
+    const width = Math.min(40, Math.max(0, ...shown.map((f) => f.target.length)));
+    for (const f of shown) console.log(`  ${LINT_LABEL[f.sev]}  ${f.target.padEnd(width)}  ${f.msg}`);
+    if (shown.length) console.log('');
+    if (runs.length) {
+      console.log('How a client runs it:');
+      const w = Math.min(40, Math.max(0, ...runs.map((r) => r.target.length)));
+      for (const r of runs) {
+        const st = starts.find((x) => x.target === r.target);
+        const result = !st ? '' : st.started ? paint('32', `  → listed ${plural(st.tools, 'tool')} in ${(st.ms / 1000).toFixed(1)} s`) : st.error ? paint('31', '  → did not start') : '';
+        const blocked = r.blocked ? paint('31', `  (not started: ${r.blocked})`) : '';
+        console.log(`  ${r.target.padEnd(w)}  ${label(r)}${needsNote(r)}${result}${values.start ? blocked : ''}`);
+      }
+      console.log('');
+    }
+    const hidden = counts.info && !values['show-info'] ? ' (add --show-info to list the info findings)' : '';
+    console.log(`${failed ? paint('31;1', '✖ failed') : paint('32;1', '✔ passed')}: ${lintSummary(counts)}${hidden}. Failing on: ${failOn}.`);
+    if (!values.start && runs.some((r) => !r.problem && !r.blocked)) console.log('Add --start to run each one and list its tools.');
+  }
+  return failed ? 1 : 0;
+}
+
+// ---------- spec ----------
+
+// Connects, records every JSON-RPC frame, makes the requests the checks need, and returns what
+// checkSpec reads. Ordinary requests go through the SDK. The probes are wrong on purpose, so the SDK
+// would never send them: over HTTP they are POSTed by hand; on stdio they go to a second copy of the
+// server with no SDK in between, the version probe first, the way a client with a version the server
+// lacks would open. (2026-07-28 has no sessions, so a fresh process must answer like the first.)
+async function recordSpecRun(config, timeout) {
+  const stderrTail = [];
+  const exchanges = [];
+  const notifications = [];
+  const pending = new Map(); // id → the request, until its response arrives
+  const client = new Client({ name: 'mcp-master-tester', version: VERSION }, {
+    capabilities: {}, ...protocolOptions(config.protocol, timeout), defaultCacheTtlMs: 0,
+  });
+  let transport;
+  try {
+    transport = buildTransport(config, stderrTail);
+    const send = transport.send.bind(transport);
+    transport.send = (msg, opts) => {
+      if (msg.id !== undefined && msg.method && !pending.has(msg.id)) pending.set(msg.id, { method: msg.method, params: msg.params });
+      return send(msg, opts);
+    };
+    let handler;
+    Object.defineProperty(transport, 'onmessage', {
+      configurable: true,
+      get: () => handler,
+      set: (fn) => {
+        handler = fn && ((msg, extra) => {
+          if (msg.id !== undefined && ('result' in msg || 'error' in msg)) {
+            const request = pending.get(msg.id);
+            pending.delete(msg.id);
+            if (request) exchanges.push({ ...request, response: 'error' in msg ? { error: msg.error } : { result: msg.result } });
+          } else if (msg.method && msg.id === undefined) {
+            notifications.push(msg);
+          }
+          fn(msg, extra);
+        });
+      },
+    });
+    await withTimeout(client.connect(transport), timeout, 'Connecting');
+  } catch (err) {
+    await client.close().catch(() => {});
+    throw Object.assign(err, { stderr: stderrTail.join('').trim() });
+  }
+
+  const era = client.getProtocolEra();
+  const server = { ...client.getServerVersion(), protocolVersion: client.getNegotiatedProtocolVersion() ?? null };
+  const capabilities = client.getServerCapabilities() ?? {};
+  const quietly = (promise) => withTimeout(promise, timeout, 'request').catch(() => {});
+  let probes = 0;
+
+  // stdio: a second copy of the server, spoken to directly. Each probe waits for the answer with its id.
+  const rawStdio = async (probesToSend) => {
+    const raw = buildTransport(config, []);
+    const waiting = new Map();
+    raw.onmessage = (msg) => {
+      if (msg.id !== undefined && ('result' in msg || 'error' in msg)) waiting.get(msg.id)?.(msg);
+      else if (msg.method && msg.id === undefined) notifications.push(msg);
+    };
+    raw.onerror = () => {};
+    try {
+      await raw.start();
+      for (const [name, method, params] of probesToSend) {
+        const id = `mmt-spec-${++probes}`;
+        const answered = new Promise((resolve) => waiting.set(id, resolve));
+        await raw.send({ jsonrpc: '2.0', id, method, params });
+        const reply = await withTimeout(answered, timeout, method).catch(() => null);
+        exchanges.push({ method, params, probe: name, response: reply ? ('error' in reply ? { error: reply.error } : { result: reply.result }) : undefined });
+      }
+    } finally {
+      await raw.close().catch(() => {});
+    }
+  };
+
+  // Over HTTP, POST it by hand, to see the status code and headers too.
+  const postRaw = async (name, method, params, { version = SPEC_VERSION, mcpMethod = method, mcpName } = {}) => {
+    const id = `mmt-spec-${++probes}`;
+    const headers = {
+      ...config.headers, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
+      'MCP-Protocol-Version': version, 'Mcp-Method': mcpMethod, ...(mcpName && { 'Mcp-Name': mcpName }),
+    };
+    const exchange = { method, params, probe: name, response: undefined };
+    try {
+      const res = await fetch(config.url, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }), signal: AbortSignal.timeout(timeout) });
+      exchange.http = { status: res.status, headers: Object.fromEntries([...res.headers].map(([k, v]) => [k.toLowerCase(), v])) };
+      const text = await res.text();
+      const bodies = (res.headers.get('content-type') ?? '').includes('text/event-stream')
+        ? text.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim())
+        : [text];
+      for (const body of bodies) {
+        let msg;
+        try { msg = JSON.parse(body); } catch { continue; }
+        if (msg?.id === id) { exchange.response = 'error' in msg ? { error: msg.error } : { result: msg.result }; break; }
+      }
+    } catch { /* no answer: the checks report it */ }
+    exchanges.push(exchange);
+  };
+
+  try {
+    if (era === 'modern') {
+      // What any client would ask, through the SDK.
+      await quietly(client.discover());
+      if (capabilities.tools) {
+        await quietly(client.listTools(undefined, { cacheMode: 'bypass' }));
+        await quietly(client.listTools(undefined, { cacheMode: 'bypass' }));
+      }
+      if (capabilities.prompts) await quietly(client.listPrompts(undefined, { cacheMode: 'bypass' }));
+      if (capabilities.resources) {
+        await quietly(client.listResources(undefined, { cacheMode: 'bypass' }));
+        await quietly(client.listResourceTemplates(undefined, { cacheMode: 'bypass' }));
+      }
+      // The probes: wrong on purpose, and none can change anything on the server.
+      const meta = (version) => ({ _meta: requestMeta(version, { name: 'mcp-master-tester', version: VERSION }) });
+      const missing = { uri: PROBES.missingResource.uri, ...meta() };
+      if (config.transport === 'stdio') {
+        await rawStdio([
+          ['version', PROBES.version.method, meta(PROBES.version.version)],
+          ['unknownMethod', PROBES.unknownMethod.method, meta()],
+          ...(capabilities.resources ? [['missingResource', PROBES.missingResource.method, missing]] : []),
+        ]);
+      } else {
+        await postRaw('version', PROBES.version.method, meta(PROBES.version.version), { version: PROBES.version.version });
+        await postRaw('unknownMethod', PROBES.unknownMethod.method, meta());
+        await postRaw('headerMismatch', PROBES.headerMismatch.method, meta(), { mcpMethod: PROBES.headerMismatch.header });
+        if (capabilities.resources) await postRaw('missingResource', PROBES.missingResource.method, missing, { mcpName: PROBES.missingResource.uri });
+      }
+    }
+  } finally {
+    await client.close().catch(() => {});
+  }
+  return { era, server, capabilities, exchanges, notifications };
+}
+
+const runSpec = (argv) => runCommand('spec', argv, {
+  failLevels: ['error', 'warn', 'info', 'never'],
+  options: { 'show-info': { type: 'boolean', default: false } },
+}, async ({ values, config, failOn, format, timeout }) => {
+  if (config.protocol !== 'auto' && config.protocol !== SPEC_VERSION) {
+    throw new UsageError(`spec checks protocol version ${SPEC_VERSION}: leave out --protocol, or pass --protocol ${SPEC_VERSION}.`);
+  }
+  const run = await recordSpecRun(config, timeout);
+  const findings = checkSpec({ ...run, transport: config.transport });
+  const counts = { error: 0, warn: 0, info: 0 };
+  for (const f of findings) counts[f.sev]++;
+  const worst = failOn === 'never' ? -1 : SEVERITIES.indexOf(failOn);
+  const failed = findings.some((f) => SEVERITIES.indexOf(f.sev) <= worst);
+  const requests = run.exchanges.length;
+
+  if (format === 'json') {
+    console.log(JSON.stringify({ server: serverJson(run.server), transport: config.transport, spec: SPEC_VERSION, requests, counts, failOn, passed: !failed, findings }, null, 2));
+  } else if (format === 'github') {
+    const kind = { error: 'error', warn: 'warning', info: 'notice' };
+    for (const f of findings) console.log(ghAnnotation(kind[f.sev], `MCP spec: ${f.target}`, f.msg));
+    console.log(`MCP spec: ${lintSummary(counts)} against protocol version ${SPEC_VERSION}. Failing on: ${failOn}.`);
+  } else {
+    const s = run.server;
+    console.log(`${paint('1', 'mcp-master-tester spec')} · ${s.name ?? 'server'}${s.version ? ` v${s.version}` : ''} · ${transportLabel(config)}${s.protocolVersion ? ` · protocol ${s.protocolVersion}` : ''}\n`);
+    const shown = findings.filter((f) => values['show-info'] || f.sev !== 'info');
+    const width = Math.min(40, Math.max(0, ...shown.map((f) => f.target.length)));
+    for (const f of shown) console.log(`  ${LINT_LABEL[f.sev]}  ${f.target.padEnd(width)}  ${f.msg}`);
+    if (shown.length) console.log('');
+    if (run.era === 'modern') console.log(`Checked against ${SPEC_VERSION} with ${plural(requests, 'request')}; no tool was called.`);
+    const hidden = counts.info && !values['show-info'] ? ' (add --show-info to list the info findings)' : '';
+    console.log(`${failed ? paint('31;1', '✖ failed') : paint('32;1', '✔ passed')}: ${lintSummary(counts)}${hidden}. Failing on: ${failOn}.`);
+  }
+  return failed ? 1 : 0;
+});
+
+// ---------- record and stats ----------
+
+async function runRecord(argv) {
+  const at = argv.indexOf('--');
+  const own = at === -1 ? argv : argv.slice(0, at);
+  const command = at === -1 ? [] : argv.slice(at + 1);
+  let values;
+  try {
+    ({ values } = parseArgs({ args: own, options: { out: { type: 'string' }, cwd: { type: 'string' }, help: { type: 'boolean', short: 'h', default: false } } }));
+    if (values.help) { console.log(HELP); return 0; }
+    if (!command.length) throw new UsageError('No server given: put its command after "--", for example: record -- node dist/index.js');
+  } catch (err) {
+    if (!(err instanceof UsageError) && !(err instanceof TypeError)) throw err;
+    console.error(`mcp-master-tester record: ${err.message}\nRun "mcp-master-tester record --help" for usage.`);
+    return 2;
+  }
+  // stdout carries the server's answers to the client, so everything else goes to stderr.
+  return record({ command, file: values.out, cwd: values.cwd, version: VERSION });
+}
+
+const num = (n) => n.toLocaleString('en-US');
+const pctOf = (x) => (x >= 0.1 ? `${Math.round(x * 100)}%` : x > 0 && x < 0.001 ? 'under 0.1%' : `${(x * 100).toFixed(1)}%`);
+const lasted = (ms) => (ms < 60000 ? `${Math.round(ms / 1000)} s` : ms < 3600000 ? `${Math.floor(ms / 60000)} min` : `${Math.floor(ms / 3600000)} h ${Math.round((ms % 3600000) / 60000)} min`);
+
+function statsText(file, rec, s) {
+  const win = `${num(CONTEXT_WINDOW / 1000)}k`;
+  const server = rec.server ? `${rec.server.name}${rec.server.version ? ` ${rec.server.version}` : ''}` : (rec.meta?.command ?? []).join(' ') || 'unknown server';
+  const lines = [
+    `mcp-master-tester stats · ${file}`,
+    `${server}${rec.protocolVersion ? ` · protocol ${rec.protocolVersion}` : ''} · ${rec.sessions > 1 ? `${rec.sessions} sessions over ` : ''}${lasted(s.durationMs)} · ${plural(s.requests, 'request')}`,
+    '',
+    `Tool calls:       ${num(s.toolCalls)}, ${num(s.toolErrors)} failed${s.waiting ? `, ${num(s.waiting)} unanswered` : ''}`,
+    `Tool definitions: ~${num(s.definitionTokens)} tokens (${pctOf(s.windowShare.definitions)} of a ${win} window), on every model request`,
+    `Tool results:     ~${num(s.resultTokens)} tokens (${pctOf(s.windowShare.results)} of a ${win} window), added once each`,
+  ];
+  if (s.byTool.length) {
+    const rows = s.byTool.map((t) => [t.name, num(t.calls), num(t.errors), `${t.p50 ?? '-'} / ${t.p95 ?? '-'}`, `~${num(t.avgTokens)}`, `~${num(t.maxTokens)}`]);
+    const head = ['Tool', 'Calls', 'Failed', 'p50 / p95 ms', 'Avg tokens', 'Largest'];
+    const width = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+    const row = (r) => r.map((c, i) => (i === 0 ? c.padEnd(width[i]) : c.padStart(width[i]))).join('  ').trimEnd();
+    lines.push('', row(head), ...rows.map(row));
+  } else {
+    lines.push('', 'No tool was called.');
+  }
+  if (s.neverCalled.length && rec.tools.length) {
+    const unused = rec.tools.filter((t) => s.neverCalled.includes(t.name));
+    lines.push('', `Not called (${num(unused.length)} of ${num(rec.tools.length)}), ~${num(toolListSize(unused).tokens)} tokens of definitions on every request:`, `  ${s.neverCalled.join(', ')}`);
+  }
+  if (rec.raw) lines.push('', `${plural(rec.raw, 'line')} on stdin or stdout ${rec.raw === 1 ? "wasn't" : "weren't"} JSON-RPC. A server that prints anything else to stdout can break its client.`);
+  if (rec.bad) lines.push('', `${plural(rec.bad, 'line')} of the file couldn't be read.`);
+  return lines.join('\n');
+}
+
+async function runStats(argv) {
+  let values, positionals;
+  try {
+    ({ values, positionals } = parseArgs({ args: argv, allowPositionals: true, options: { format: { type: 'string', default: 'text' }, help: { type: 'boolean', short: 'h', default: false } } }));
+    if (values.help) { console.log(HELP); return 0; }
+    if (positionals.length !== 1) throw new UsageError('Give one recording, made with "mcp-master-tester record".');
+    if (!['text', 'json'].includes(values.format)) throw new UsageError(`--format must be text or json (got "${values.format}")`);
+    if (!existsSync(positionals[0])) throw new UsageError(`No file at ${positionals[0]}`);
+  } catch (err) {
+    if (!(err instanceof UsageError) && !(err instanceof TypeError)) throw err;
+    console.error(`mcp-master-tester stats: ${err.message}\nRun "mcp-master-tester stats --help" for usage.`);
+    return 2;
+  }
+  const file = positionals[0];
+  const rec = readRecording(readFileSync(file, 'utf8'));
+  if (!rec.messages) {
+    console.error(`mcp-master-tester stats: ${file} has no JSON-RPC messages. Make a recording with "mcp-master-tester record".`);
+    return 2;
+  }
+  const s = summarize(rec.stats, rec.tools);
+  if (values.format === 'json') {
+    console.log(JSON.stringify({ file, server: rec.server, protocolVersion: rec.protocolVersion, recordedWith: rec.meta?.version ?? null,
+      command: rec.meta?.command ?? null, exitCode: rec.end?.code ?? null, sessions: rec.sessions, messages: rec.messages, rawLines: rec.raw, unreadableLines: rec.bad, ...s }, null, 2));
+  } else {
+    console.log(statsText(file, rec, s));
+  }
+  return 0;
+}
+
 // ---------- dispatch ----------
 
-const COMMANDS = { lint: runLint, smoke: runSmokeCommand, snapshot: runSnapshot, diff: runDiff, eval: runEval };
+const COMMANDS = { lint: runLint, smoke: runSmokeCommand, snapshot: runSnapshot, diff: runDiff, eval: runEval, registry: runRegistry, spec: runSpec, record: runRecord, stats: runStats };
 const [sub, ...rest] = process.argv.slice(2);
 if (Object.hasOwn(COMMANDS, sub)) {
   // Exit explicitly (a remote transport can keep the event loop alive), but only after stdout has

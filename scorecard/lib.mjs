@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { canonical } from '../public/diff.js';
 import { lintTools } from '../public/lint.js';
+import { commandFor } from '../public/registry.js';
 
 export const TOP_N = 100;
 export const WORK_DIR = '/work';  // a server's working directory inside the scan container
@@ -42,47 +43,8 @@ export function packageCandidates(servers) {
   return out;
 }
 
-// Arguments from a registry package entry. A value the publisher gave is used as is; an argument with
-// no value or default is left out, unless it is required, which makes the server one we can't start
-// without configuring it. Values with {placeholders} also need configuring.
-function registryArgs(list = []) {
-  const argv = [];
-  for (const a of list) {
-    const value = a.value ?? a.default;
-    const what = a.valueHint ?? a.name ?? a.description ?? 'an argument';
-    if (value === undefined || value === null || value === '') {
-      if (a.isRequired) return { problem: `needs ${String(what).slice(0, 60)}` };
-      continue;
-    }
-    if (/\{[^}]*\}/.test(String(value))) return { problem: `needs ${String(what).slice(0, 60)}` };
-    if (a.type === 'named') argv.push(String(a.name), String(value));
-    else argv.push(String(value));
-  }
-  return { argv };
-}
-
-// The command that starts a registry package, or the reason it can't be started unattended.
-// Environment variables get only the defaults the publisher set; no key or token is ever made up,
-// so a server that needs one either starts without it (most still list their tools) or fails to.
-export function commandFor(c) {
-  const runner = c.type === 'npm' ? 'npx' : 'uvx';
-  const spec = c.version ? `${c.identifier}@${c.version}` : c.identifier;
-  const runtime = c.pkg.runtimeHint === runner ? registryArgs(c.pkg.runtimeArguments) : { argv: [] };
-  const pkgArgs = registryArgs(c.pkg.packageArguments);
-  const problem = runtime.problem ?? pkgArgs.problem;
-  if (problem) return { problem };
-  const rt = runtime.argv.filter((a) => a !== '-y');
-  const namesPackage = rt.some((a) => a === c.identifier || a.startsWith(`${c.identifier}@`) || a.startsWith(`${c.identifier}=`));
-  const command = [runner, ...(runner === 'npx' ? ['-y'] : []), ...rt, ...(namesPackage ? [] : [spec]), ...pkgArgs.argv];
-  const env = {};
-  const needs = [];
-  for (const v of c.pkg.environmentVariables ?? []) {
-    if (!v?.name) continue;
-    if (v.default !== undefined && v.default !== null && v.default !== '' && !v.isSecret) env[v.name] = String(v.default);
-    else if (v.isRequired) needs.push(String(v.name));
-  }
-  return { command, env, needs };
-}
+// The command a registry package entry gives, shared with `mcp-master-tester registry`.
+export { commandFor };
 
 // The TOP_N most downloaded packages, most first; ties keep registry-name order.
 export function pickTop(candidates, downloads, n = TOP_N) {
@@ -158,7 +120,13 @@ export function checkScanResult(raw, id) {
   if (!Array.isArray(raw.tools) || raw.tools.length > LIMITS.tools) return null;
   if (!raw.tools.every((t) => t && typeof t === 'object' && !Array.isArray(t) && typeof t.name === 'string' && t.name.length <= LIMITS.nameChars)) return null;
   const server = raw.server && typeof raw.server === 'object' ? { name: str(raw.server.name), version: str(raw.server.version) } : { name: null, version: null };
-  return { ok: true, tools: raw.tools, server, ms: Number.isFinite(raw.ms) ? raw.ms : null };
+  // The second listing in the same session: kept only when it has exactly the expected shape.
+  const re = raw.relisted;
+  const relisted = re && typeof re === 'object' && typeof re.same === 'boolean' && Number.isInteger(re.tools) && re.tools >= 0 && re.tools <= LIMITS.tools
+    ? { same: re.same, tools: re.tools } : null;
+  // The protocol version the server settled on: a date, such as 2026-07-28, or nothing.
+  const protocolVersion = typeof raw.protocolVersion === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.protocolVersion) ? raw.protocolVersion : null;
+  return { ok: true, tools: raw.tools, server, protocolVersion, relisted, ms: Number.isFinite(raw.ms) ? raw.ms : null };
 }
 
 const size = (x) => JSON.stringify(x ?? null).length;
@@ -169,6 +137,15 @@ const tokens = (chars) => Math.round(chars / 4);
 export const shownTokens = (m) => m.o200k ?? m.tokens;
 export const shownTokensWithoutOutputSchemas = (m) => m.o200kWithoutOutputSchemas ?? m.tokensWithoutOutputSchemas;
 
+// A parameter that lists its allowed values: an enum, an array of enum values, or a choice of constants.
+export function hasEnum(p) {
+  if (!p || typeof p !== 'object') return false;
+  if (Array.isArray(p.enum) && p.enum.length) return true;
+  if (p.items && typeof p.items === 'object' && Array.isArray(p.items.enum) && p.items.enum.length) return true;
+  const options = Array.isArray(p.oneOf) ? p.oneOf : Array.isArray(p.anyOf) ? p.anyOf : null;
+  return Boolean(options?.length && options.every((o) => o && typeof o === 'object' && 'const' in o));
+}
+
 // The numbers the scorecard shows for one server: the same measures as the first survey, plus a real
 // token count when a counter is given (build.mjs passes OpenAI's o200k tokenizer).
 export function serverMetrics(tools, { count } = {}) {
@@ -176,7 +153,10 @@ export function serverMetrics(tools, { count } = {}) {
   const real = (list) => (count ? count(list.map((t) => JSON.stringify(t)).join('')) : undefined);
   const findings = (() => { try { return lintTools(tools); } catch { return []; } })();
   const params = tools.flatMap((t) => Object.values(t.inputSchema?.properties ?? {}));
-  const big = tools.reduce((a, t) => (!a || size(t) > size(a) ? t : a), null);
+  // The largest tool by the same measure the page shows: the real count when there is one.
+  const weigh = count ? (t) => count(JSON.stringify(t)) : size;
+  const weights = new Map(tools.map((t) => [t, weigh(t)]));
+  const big = tools.reduce((a, t) => (!a || weights.get(t) > weights.get(a) ? t : a), null);
   const ann = (t) => (t.annotations && typeof t.annotations === 'object' ? t.annotations : {});
   return {
     tools: tools.length,
@@ -185,13 +165,14 @@ export function serverMetrics(tools, { count } = {}) {
     tokensWithoutOutputSchemas: tokens(withoutOut.reduce((n, t) => n + size(t), 0)),
     o200k: real(tools),
     o200kWithoutOutputSchemas: real(withoutOut),
-    largest: big ? { name: big.name, tokens: tokens(size(big)) } : null,
+    largest: big ? { name: big.name, tokens: tokens(size(big)), ...(count ? { o200k: weights.get(big) } : {}) } : null,
     labelled: tools.filter((t) => t.annotations && Object.keys(t.annotations).length).length,
     readOnly: tools.filter((t) => ann(t).readOnlyHint === true).length,
     destructive: tools.filter((t) => ann(t).destructiveHint === true).length,
     noDescription: tools.filter((t) => !t.description).length,
     params: params.length,
     paramsNoDescription: params.filter((p) => !(p && typeof p === 'object' && p.description)).length,
+    paramsEnum: params.filter(hasEnum).length,
     outputSchemas: tools.filter((t) => t.outputSchema).length,
     lint: { error: findings.filter((f) => f.sev === 'error').length, warn: findings.filter((f) => f.sev === 'warn').length },
     toolNames: tools.map((t) => t.name).sort(),
@@ -212,6 +193,16 @@ export function changeSince(prev, cur) {
     removed: [...before].filter((n) => !after.has(n)),
     changed: prev.metrics.hash !== undefined && prev.metrics.hash !== cur.metrics.hash,
   };
+}
+
+// A scheduled run that starts late (GitHub delays cron, sometimes by most of a day) mustn't make a second
+// scorecard for a month that already has one, published or waiting as a pull request branch.
+// files: names in docs/scorecard; branches: remote branch names. Returns what was found, or null.
+export function alreadyThisMonth(date, { files = [], branches = [] } = {}) {
+  const month = String(date).slice(0, 7);
+  if (!/^\d{4}-\d{2}$/.test(month)) return null;
+  return files.find((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f) && f.startsWith(`${month}-`))
+    ?? branches.find((b) => /^scorecard\/\d{4}-\d{2}-\d{2}$/.test(b) && b.startsWith(`scorecard/${month}-`)) ?? null;
 }
 
 export const median = (xs) => {
